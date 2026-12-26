@@ -673,9 +673,15 @@ pub(crate) fn device_profile_for_machine(machine: &str) -> (&'static [u8], u32, 
     }
 }
 
+pub fn panel_dimensions() -> (u32, u32) {
+    (
+        PANEL_WIDTH.load(Ordering::Acquire),
+        PANEL_HEIGHT.load(Ordering::Acquire),
+    )
+}
+
 pub fn render_display_metrics() -> ScaledDisplayMetrics {
-    let nw = PANEL_WIDTH.load(Ordering::Acquire);
-    let nh = PANEL_HEIGHT.load(Ordering::Acquire);
+    let (nw, nh) = panel_dimensions();
     let nppi = PANEL_PPI.load(Ordering::Acquire);
     compute_scaled_framebuffer_dims(nw, nh, nppi, display_render_scale())
 }

@@ -436,8 +436,7 @@ struct SimulatorRunner {
     this.isDuoMode = true;
     this.duoHostClass = this.fitBootPanel ? 'native-wide-fold' :
       classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
-    // Booting the landscape Duo panel on HOP-AL00 crops and inverts the
-    // home screen. Keep one portrait guest panel even on an expanded boot.
+    // Keep one portrait guest panel on Pura X Max even on an expanded boot.
     const posture = this.fitBootPanel ? DUO_POSTURE_FOLDED : queryCurrentPosture();
     const panel = resolveDuoDisplayForPosture(posture);
     this.duoFrameLandscape = panel.width > panel.height;
@@ -1174,12 +1173,12 @@ struct SimulatorRunner {
           if (br && br.seq > 0) {
             simulatorHardwareBridge.applyGuestBrightness(br.brightness, br.seq);
           }
-          const guestLandscape = Boolean(br && br.landscape);
-          if (br?.landscape !== undefined && this.firstFramePresented &&
+          const guestLandscape = br?.landscape;
+          if (guestLandscape !== undefined && this.firstFramePresented &&
             this.duoFrameLandscape !== guestLandscape) {
             this.duoFrameLandscape = guestLandscape;
           }
-          if (guestLandscape !== this.lastLandscape) {
+          if (guestLandscape !== undefined && this.firstFramePresented && guestLandscape !== this.lastLandscape) {
             this.lastLandscape = guestLandscape;
             const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
             if (ctx) {
@@ -1880,6 +1879,12 @@ struct SimulatorRunner {
       if (!this.isWatchMode && this.firstFramePresented && this.assistiveTouchEnabled) {
         AssistiveTouchOverlay({
           isWatchMode: this.isWatchMode,
+          isLandscape: this.duoFrameLandscape,
+          onToggleRotation: () => {
+            // Only the poller changes the window once the guest presents the new orientation.
+            const nextOrient = this.duoFrameLandscape ? 1 : 3;
+            this.runtime?.dispatchIosSimulatorOrientation?.(nextOrient, 0);
+          },
           hostViewportW: this.hostViewportW,
           hostViewportH: this.hostViewportH,
           onDispatchSwipe: (x0: number, y0: number, x1: number, y1: number, durationMs: number, holdEndMs?: number) => {

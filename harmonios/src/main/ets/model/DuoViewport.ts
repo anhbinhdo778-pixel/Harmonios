@@ -4,10 +4,11 @@ export interface DuoViewportRect {
   scale: number;
 }
 
-// The HOP-AL00 cannot reliably relaunch the guest display services when
+// Pura X Max variants cannot reliably relaunch the guest display services when
 // switching panels. Other models keep the native Duo hinge path.
 export function fitsBootPanel(productModel: string, foldable: boolean): boolean {
-  return foldable && productModel.trim() === 'HOP-AL00';
+  const model = productModel.trim();
+  return foldable && (model === 'HOP-AL00' || model === 'HOP-AL10');
 }
 
 export function computeDuoViewport(

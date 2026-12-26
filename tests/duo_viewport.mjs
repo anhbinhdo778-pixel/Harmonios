@@ -3,11 +3,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fitDuoWindow, fitsBootPanel } from '../harmonios/src/main/ets/model/DuoViewport.ts';
 
-test('only the foldable HOP-AL00 uses the stable guest panel', () => {
+test('only foldable Pura X Max variants use the stable guest panel', () => {
   assert.equal(fitsBootPanel('HOP-AL00 ', true), true);
   assert.equal(fitsBootPanel('HOP-AL00', false), false);
   assert.equal(fitsBootPanel('MRT-AL10', true), false);
   assert.equal(fitsBootPanel('HOP-AL00X', true), false);
+  assert.equal(fitsBootPanel('HOP-AL10X', true), false);
+});
+
+test('HOP-AL10 accepts trimmed model names and requires a foldable host', () => {
+  assert.equal(fitsBootPanel('HOP-AL10', true), true);
+  assert.equal(fitsBootPanel(' \tHOP-AL10 ', true), true);
+  assert.equal(fitsBootPanel('HOP-AL10', false), false);
 });
 
 const outer = [1398, 2034];

@@ -3,6 +3,7 @@ import { curves } from '@kit.ArkUI';
 @Component
 export struct AssistiveTouchOverlay {
   @Prop isWatchMode: boolean = false;
+  @Prop isLandscape: boolean = false;
   @Prop hostViewportW: number = 400;
   @Prop hostViewportH: number = 840;
 
@@ -11,6 +12,7 @@ export struct AssistiveTouchOverlay {
   onDispatchButtonTap: (usagePage: number, usage: number, holdMs?: number) => void = () => {};
   onDispatchButtonState: (usagePage: number, usage: number, down: boolean) => void = () => {};
   onOpenInstaller: () => void = () => {};
+  onToggleRotation: () => void = () => {};
   onHaptic: (strong: boolean) => void = () => {};
 
   @State private menuOpen: boolean = false;
@@ -74,7 +76,7 @@ export struct AssistiveTouchOverlay {
           this.onDispatchSwipe(0.50, 0.99, 0.50, 0.64, 150);
         }, 80);
       }
-    }, 240);
+    }, 180);
   }
 
   private scheduleIdle(): void {
@@ -222,7 +224,7 @@ export struct AssistiveTouchOverlay {
       }
 
       // Single persistent morphing container: smoothly springs from the circular edge ball
-      // into the centered 7-item frosted glass squircle panel (and back).
+      // into the centered frosted glass squircle panel (and back).
       Stack({ alignContent: Alignment.Center }) {
         // Collapsed circular floating ball visual
         Stack({ alignContent: Alignment.Center }) {
@@ -244,16 +246,22 @@ export struct AssistiveTouchOverlay {
         .opacity(this.menuOpen ? 0 : 1)
         .hitTestBehavior(this.menuOpen ? HitTestMode.None : HitTestMode.Default)
 
-        // Expanded 7-item symmetric perimeter menu (empty center, no Lock Screen)
+        // Expanded perimeter menu with an empty center.
         Column({ space: 10 }) {
-          // Top row: 通知中心 · (empty) · 控制中心
+          // Top row: 通知中心 · 旋转屏幕 · 控制中心
           Row() {
             this.menuCell($r('sys.symbol.bell_fill'), '通知\n中心', () => {
               this.onDispatchSwipe(0.28, 0.02, 0.28, 0.68, 200);
             })
-            Column()
-              .layoutWeight(1)
-              .height(78)
+            if (this.isWatchMode) {
+              Column()
+                .layoutWeight(1)
+                .height(78)
+            } else {
+              this.menuCell($r('sys.symbol.arrow_counterclockwise'), this.isLandscape ? '竖屏' : '横屏', () => {
+                this.onToggleRotation();
+              })
+            }
             this.menuCell($r('sys.symbol.slider_horizontal_2'), '控制\n中心', () => {
               if (this.isWatchMode) {
                 this.onDispatchButtonTap(0x0C, 0x30, 60);

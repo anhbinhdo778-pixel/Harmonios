@@ -1360,8 +1360,7 @@ impl OhosSwapchain {
             }
         }
 
-        let flip_180 = src_width > src_height;
-        LAST_SRC_LANDSCAPE.store(flip_180, std::sync::atomic::Ordering::Release);
+        let flip_180 = record_source_and_should_flip(src_width, src_height);
         let (effective_tex, eff_w, eff_h, src_matches_swapchain) = if self.needs_blit
             && !self.rgba_blit_init_failed
         {
@@ -1667,10 +1666,9 @@ impl PresentCore {
             );
 
             let same_extent = src_width == self.extent.width && src_height == self.extent.height;
-            let flip_180 = !src_matches_swapchain && src_width > src_height;
-            if !src_matches_swapchain {
-                LAST_SRC_LANDSCAPE.store(flip_180, std::sync::atomic::Ordering::Release);
-            }
+            // A pre-blitted source already recorded the original guest aspect ratio.
+            let flip_180 =
+                !src_matches_swapchain && record_source_and_should_flip(src_width, src_height);
             if (src_matches_swapchain || !self.needs_blit) && same_extent && !flip_180 {
                 let region = vk::ImageCopy {
                     src_subresource: subresource_layers,
@@ -2081,6 +2079,26 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_present(
     })
 }
 
+fn should_flip_landscape_180(
+    src_width: u32,
+    src_height: u32,
+    is_duo: bool,
+    panel_w: u32,
+    panel_h: u32,
+) -> bool {
+    // The Duo inner panel produces upright landscape frames natively.
+    src_width > src_height && !(is_duo && panel_w > panel_h)
+}
+
+fn record_source_and_should_flip(src_width: u32, src_height: u32) -> bool {
+    let landscape = src_width > src_height;
+    LAST_SRC_LANDSCAPE.store(landscape, std::sync::atomic::Ordering::Release);
+    let (panel_w, panel_h) = crate::darwin::iokit_sim::panel_dimensions();
+    // Avoid the identity store read lock unless the Duo exemption could apply.
+    let is_duo = landscape && panel_w > panel_h && crate::darwin::sysctl::is_iphone_duo();
+    should_flip_landscape_180(src_width, src_height, is_duo, panel_w, panel_h)
+}
+
 /// Present a shared GPU `IOSurface` (and optional GPU overlay `IOSurface`s) directly
 /// onto `swapchain` on `queue` with zero CPU pixel copies.
 /// Returns 0 on OK, 1 on SUBOPTIMAL, 2 on OUT_OF_DATE, -1 on error / missing GPU backing.
@@ -2184,6 +2202,24 @@ pub unsafe extern "C" fn hm_metal_objc_swapchain_destroy(swapchain: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_native_duo_landscape_skips_the_landscape_flip() {
+        assert!(should_flip_landscape_180(2778, 1284, false, 1284, 2778));
+        assert!(should_flip_landscape_180(2034, 1398, true, 1398, 2034));
+        assert!(!should_flip_landscape_180(2853, 2007, true, 2853, 2007));
+        assert!(should_flip_landscape_180(2853, 2007, false, 2853, 2007));
+    }
+
+    #[test]
+    fn portrait_and_square_frames_never_flip() {
+        for is_duo in [false, true] {
+            for (w, h) in [(1398, 2034), (2853, 2007)] {
+                assert!(!should_flip_landscape_180(1398, 2034, is_duo, w, h));
+                assert!(!should_flip_landscape_180(1024, 1024, is_duo, w, h));
+            }
+        }
+    }
 
     #[test]
     fn prefers_bgra8_unorm_copy_over_rgba8_blit() {

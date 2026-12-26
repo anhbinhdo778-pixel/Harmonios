@@ -72,6 +72,38 @@ impl FastSvcStubPage {
             next_slot: FAST_SVC_COMMON_TRAMPOLINE.len() * 4,
         }
     }
+
+    fn trim_unused_pages(&mut self) {
+        debug_assert!(self.next_slot >= FAST_SVC_COMMON_TRAMPOLINE.len() * 4);
+        debug_assert!(self.next_slot <= self.bytes.len());
+        let mask = PAGE as usize - 1;
+        let used = (self.next_slot.max(1) + mask) & !mask;
+        self.bytes.truncate(used.min(self.bytes.len()));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Cssc {
+    MinMaxReg,
+    MinMaxImm,
+    Ctz,
+    Abs,
+    Cnt,
+}
+
+fn decode_cssc(insn: u32) -> Option<Cssc> {
+    if insn & 0x7fe0_f000 == 0x1ac0_6000 {
+        return Some(Cssc::MinMaxReg);
+    }
+    if insn & 0x7ff0_0000 == 0x11c0_0000 {
+        return Some(Cssc::MinMaxImm);
+    }
+    match insn & 0x7fff_fc00 {
+        0x5ac0_1800 => Some(Cssc::Ctz),
+        0x5ac0_2000 => Some(Cssc::Abs),
+        0x5ac0_1c00 => Some(Cssc::Cnt),
+        _ => None,
+    }
 }
 
 struct FastSvcStubPool {
@@ -180,7 +212,7 @@ impl FastSvcStubPool {
         });
         // Reserve stub pages for FEAT_CSSC trampolines so early svc #0x80
         // sites cannot starve high-offset frameworks like CoreServicesStore.
-        let cssc_reserve = 24usize.min(self.max_pages / 2);
+        let cssc_reserve = 48usize.min(self.max_pages / 2);
         let svc_page_cap = self.max_pages.saturating_sub(cssc_reserve);
         if page_idx.is_none() && self.pages.len() < svc_page_cap {
             page_idx = self.alloc_stub_page_near(site_off, &[PAGE]);
@@ -201,62 +233,18 @@ impl FastSvcStubPool {
     }
 
     fn alloc_cssc_stub(&mut self, site_off: u64, insn: u32) -> Option<(u32, u64)> {
-        let is_reg = (insn & 0x7fe0_f000) == 0x1ac0_6000;
-        let is_imm = (insn & 0x7ff0_0000) == 0x11c0_0000;
-        let is_ctz = (insn & 0x7fff_fc00) == 0x5ac0_1800;
-        if !is_reg && !is_imm && !is_ctz {
-            return None;
-        }
-        let sf = (insn >> 31) != 0;
+        let kind = decode_cssc(insn)?;
+        let sf = insn & 0x8000_0000;
+        // Register 31 denotes ZR in these instructions and their replacements.
         let rd = insn & 31;
         let rn = (insn >> 5) & 31;
-        if rd == 31 || rn == 31 {
-            return None;
-        }
-        if is_ctz {
-            // CTZ <d>, <n> lowers directly to RBIT <d>, <n>; CLZ <d>, <d>; B ret
-            // (3 words, zero stack, zero scratch regs, preserves NZCV).
-            let stub_words = 3usize;
-            let stub_bytes = stub_words * 4;
-            let ret_off = site_off.checked_add(4)?;
-            let mut page_idx = self.pages.iter().position(|p| {
-                p.next_slot + stub_bytes <= p.bytes.len()
-                    && (p.offset + p.next_slot as u64).abs_diff(site_off)
-                        <= FAST_SVC_MAX_BRANCH_DIST
-            });
-            if page_idx.is_none() && self.pages.len() < self.max_pages {
-                page_idx = self.alloc_stub_page_near(site_off, &[0x40000, 0x10000, PAGE]);
-            }
-            let page = &mut self.pages[page_idx?];
-            let stub_off = page.offset + page.next_slot as u64;
-            let site_b = encode_arm64_b(site_off, stub_off)?;
-            let back_b = encode_arm64_b(stub_off + 8, ret_off)?;
-            let rbit = (if sf { 0xdac0_0000u32 } else { 0x5ac0_0000u32 }) | (rn << 5) | rd;
-            let clz = (if sf { 0xdac0_1000u32 } else { 0x5ac0_1000u32 }) | (rd << 5) | rd;
-            let slot = page.next_slot;
-            page.bytes[slot..slot + 4].copy_from_slice(&rbit.to_le_bytes());
-            page.bytes[slot + 4..slot + 8].copy_from_slice(&clz.to_le_bytes());
-            page.bytes[slot + 8..slot + 12].copy_from_slice(&back_b.to_le_bytes());
-            page.next_slot += stub_bytes;
-            self.rewritten_sites += 1;
-            return Some((site_b, stub_off));
-        }
-        let (op, rm_opt, imm8_opt) = if is_reg {
-            let rm = (insn >> 16) & 31;
-            if rm == 31 {
-                return None;
-            }
-            ((insn >> 10) & 3, Some(rm), None)
-        } else {
-            ((insn >> 18) & 3, None, Some((insn >> 10) & 0xff))
+        let stub_words: usize = match kind {
+            Cssc::Ctz => 3,
+            Cssc::Abs => 8,
+            Cssc::Cnt => 9,
+            Cssc::MinMaxReg => 11,
+            Cssc::MinMaxImm => 12,
         };
-        let cond: u32 = match op {
-            0 => 12, // SMAX -> GT
-            1 => 8,  // UMAX -> HI
-            2 => 11, // SMIN -> LT
-            _ => 3,  // UMIN -> LO
-        };
-        let stub_words: usize = if is_reg { 11 } else { 13 };
         let stub_bytes = stub_words * 4;
         let ret_off = site_off.checked_add(4)?;
         let mut page_idx = self.pages.iter().position(|p| {
@@ -264,7 +252,10 @@ impl FastSvcStubPool {
                 && (p.offset + p.next_slot as u64).abs_diff(site_off) <= FAST_SVC_MAX_BRANCH_DIST
         });
         if page_idx.is_none() && self.pages.len() < self.max_pages {
-            page_idx = self.alloc_stub_page_near(site_off, &[0x40000, 0x10000, PAGE]);
+            page_idx = self.alloc_stub_page_near(
+                site_off,
+                &[0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE],
+            );
         }
         let page = &mut self.pages[page_idx?];
         let stub_off = page.offset + page.next_slot as u64;
@@ -283,47 +274,79 @@ impl FastSvcStubPool {
             }
             16
         };
-        let cmp_base = if sf { 0xeb00_001fu32 } else { 0x6b00_001fu32 };
-        let csel_base = if sf { 0x9a80_0000u32 } else { 0x1a80_0000u32 };
-        if let Some(rm) = rm_opt {
-            let t1 = pick_scratch(&[rd, rn, rm]);
-            emit(0, 0xd100_43ff); // sub sp, sp, #16
-            emit(1, 0xf900_03e0 | t1); // str x<t1>, [sp]
-            emit(2, 0xd53b_4200 | t1); // mrs x<t1>, nzcv
-            emit(3, 0xf900_07e0 | t1); // str x<t1>, [sp, #8]
-            emit(4, cmp_base | (rm << 16) | (rn << 5)); // cmp <rn>, <rm>
-            emit(5, csel_base | (rm << 16) | (cond << 12) | (rn << 5) | rd); // csel <rd>, <rn>, <rm>, <cond>
-            emit(6, 0xf940_07e0 | t1); // ldr x<t1>, [sp, #8]
-            emit(7, 0xd51b_4200 | t1); // msr nzcv, x<t1>
-            emit(8, 0xf940_03e0 | t1); // ldr x<t1>, [sp]
-            emit(9, 0x9100_43ff); // add sp, sp, #16
-            emit(10, back_b);
-        } else {
-            let imm8 = imm8_opt?;
-            let t1 = pick_scratch(&[rd, rn]);
-            let t2 = pick_scratch(&[rd, rn, t1]);
-            let is_signed = op == 0 || op == 2;
-            let mov_imm = if is_signed && (imm8 as i8) < 0 {
-                let sv = (imm8 as i8) as i64;
-                let inv = (!sv as u64) & 0xffff;
-                0x9280_0000u32 | ((inv as u32) << 5) | t2 // movn x<t2>, #(~sv)
-            } else {
-                0xd280_0000u32 | (imm8 << 5) | t2 // movz x<t2>, #imm8
-            };
-            emit(0, 0xd100_83ff); // sub sp, sp, #32
-            emit(1, 0xa900_03e0 | (t2 << 10) | t1); // stp x<t1>, x<t2>, [sp]
-            emit(2, 0xd53b_4200 | t1); // mrs x<t1>, nzcv
-            emit(3, 0xf900_0be0 | t1); // str x<t1>, [sp, #16]
-            emit(4, mov_imm);
-            emit(5, cmp_base | (t2 << 16) | (rn << 5)); // cmp <rn>, <t2>
-            emit(6, csel_base | (t2 << 16) | (cond << 12) | (rn << 5) | rd); // csel <rd>, <rn>, <t2>, <cond>
-            emit(7, 0xf940_0be0 | t1); // ldr x<t1>, [sp, #16]
-            emit(8, 0xd51b_4200 | t1); // msr nzcv, x<t1>
-            emit(9, 0xa940_03e0 | (t2 << 10) | t1); // ldp x<t1>, x<t2>, [sp]
-            emit(10, 0x9100_83ff); // add sp, sp, #32
-            emit(11, 0xd503_201f); // nop (align back_b slot 12)
-            emit(12, back_b);
+        let cmp_base = sf | 0x6b00_001f;
+        let csel_base = sf | 0x1a80_0000;
+        let cond = |op: u32| [12u32, 8, 11, 3][op as usize]; // GT, HI, LT, LO
+        // Leave the caller's entire Darwin red zone [old_sp - 128, old_sp)
+        // untouched. Only the low 16 or 32 bytes of each frame are ours.
+        match kind {
+            Cssc::Ctz => {
+                emit(0, sf | 0x5ac0_0000 | (rn << 5) | rd); // rbit
+                emit(1, sf | 0x5ac0_1000 | (rd << 5) | rd); // clz
+            }
+            Cssc::Abs => {
+                let t1 = pick_scratch(&[rd, rn]);
+                let asr = if sf != 0 { 0x937f_fc00 } else { 0x131f_7c00 };
+                emit(0, 0xd102_43ff); // sub sp, sp, #144
+                emit(1, 0xf900_03e0 | t1); // str x<t1>, [sp]
+                emit(2, asr | (rn << 5) | t1); // asr t1, rn, #63 or #31
+                emit(3, sf | 0x4a00_0000 | (t1 << 16) | (rn << 5) | rd); // eor
+                emit(4, sf | 0x4b00_0000 | (t1 << 16) | (rd << 5) | rd); // sub
+                emit(5, 0xf940_03e0 | t1); // ldr x<t1>, [sp]
+                emit(6, 0x9102_43ff); // add sp, sp, #144
+            }
+            Cssc::Cnt => {
+                let fmov = if sf != 0 { 0x9e67_0000 } else { 0x1e27_0000 };
+                emit(0, 0xd102_43ff); // sub sp, sp, #144
+                emit(1, 0x3d80_03e0); // str q0, [sp]
+                emit(2, fmov | (rn << 5)); // fmov d0, xn or s0, wn (zero upper bits)
+                emit(3, 0x0e20_5800); // cnt v0.8b, v0.8b
+                emit(4, 0x0e31_b800); // addv b0, v0.8b
+                emit(5, 0x0e01_3c00 | rd); // umov wd, v0.b[0]
+                emit(6, 0x3dc0_03e0); // ldr q0, [sp]
+                emit(7, 0x9102_43ff); // add sp, sp, #144
+            }
+            Cssc::MinMaxReg => {
+                let rm = (insn >> 16) & 31;
+                let cond = cond((insn >> 10) & 3);
+                let t1 = pick_scratch(&[rd, rn, rm]);
+                emit(0, 0xd102_43ff); // sub sp, sp, #144
+                emit(1, 0xf900_03e0 | t1); // str x<t1>, [sp]
+                emit(2, 0xd53b_4200 | t1); // mrs x<t1>, nzcv
+                emit(3, 0xf900_07e0 | t1); // str x<t1>, [sp, #8]
+                emit(4, cmp_base | (rm << 16) | (rn << 5)); // cmp <rn>, <rm>
+                emit(5, csel_base | (rm << 16) | (cond << 12) | (rn << 5) | rd); // csel <rd>, <rn>, <rm>, <cond>
+                emit(6, 0xf940_07e0 | t1); // ldr x<t1>, [sp, #8]
+                emit(7, 0xd51b_4200 | t1); // msr nzcv, x<t1>
+                emit(8, 0xf940_03e0 | t1); // ldr x<t1>, [sp]
+                emit(9, 0x9102_43ff); // add sp, sp, #144
+            }
+            Cssc::MinMaxImm => {
+                let imm8 = (insn >> 10) & 0xff;
+                let op = (insn >> 18) & 3;
+                let cond = cond(op);
+                let t1 = pick_scratch(&[rd, rn]);
+                let t2 = pick_scratch(&[rd, rn, t1]);
+                let is_signed = op == 0 || op == 2;
+                let mov_imm = if is_signed && (imm8 as i8) < 0 {
+                    sf | 0x1280_0000 | ((!imm8 & 0xff) << 5) | t2 // movn
+                } else {
+                    sf | 0x5280_0000 | (imm8 << 5) | t2 // movz
+                };
+                emit(0, 0xd102_83ff); // sub sp, sp, #160
+                emit(1, 0xa900_03e0 | (t2 << 10) | t1); // stp x<t1>, x<t2>, [sp]
+                emit(2, 0xd53b_4200 | t1); // mrs x<t1>, nzcv
+                emit(3, 0xf900_0be0 | t1); // str x<t1>, [sp, #16]
+                emit(4, mov_imm);
+                emit(5, cmp_base | (t2 << 16) | (rn << 5)); // cmp <rn>, <t2>
+                emit(6, csel_base | (t2 << 16) | (cond << 12) | (rn << 5) | rd); // csel <rd>, <rn>, <t2>, <cond>
+                emit(7, 0xf940_0be0 | t1); // ldr x<t1>, [sp, #16]
+                emit(8, 0xd51b_4200 | t1); // msr nzcv, x<t1>
+                emit(9, 0xa940_03e0 | (t2 << 10) | t1); // ldp x<t1>, x<t2>, [sp]
+                emit(10, 0x9102_83ff); // add sp, sp, #160
+            }
         }
+        emit(stub_words - 1, back_b);
         page.next_slot += stub_bytes;
         self.rewritten_sites += 1;
         Some((site_b, stub_off))
@@ -584,6 +607,24 @@ fn coalesce(c: &CacheSet, mut ranges: Vec<Range>, maximum: usize) -> Result<Vec<
     }
     Ok(result)
 }
+
+fn coalesce_with_stub_headroom(
+    c: &CacheSet,
+    ranges: Vec<Range>,
+    max_ranges: usize,
+) -> Result<Vec<Range>> {
+    // Reserve PHDR slots for fast_svc and CSSC, relaxing the budget for small limits.
+    for headroom in [80usize, 48, 24, 12] {
+        let target = max_ranges.saturating_sub(headroom);
+        if target > 0 && target < ranges.len() {
+            if let Ok(merged) = coalesce(c, ranges.clone(), target) {
+                return Ok(merged);
+            }
+        }
+    }
+    coalesce(c, ranges, max_ranges)
+}
+
 fn branch(pc: u64, w: u32) -> Option<u64> {
     if w & 0x7c000000 != 0x14000000 {
         return None;
@@ -1202,14 +1243,7 @@ pub fn pack(
             return Err("invalid ELF program-header limit".into());
         }
         let max_ranges = ((n - 64) / 56 - fixed_headers) as usize;
-        // Reserve PHDR slots for fast_svc + FEAT_CSSC trampoline stub pages so
-        // coalesced RX subcache mappings cannot starve CSSC patching (e.g. CoreServicesStore).
-        const STUB_PAGE_HEADROOM: usize = 48;
-        let target_ranges = max_ranges.saturating_sub(STUB_PAGE_HEADROOM);
-        ranges = match coalesce(&c, ranges.clone(), target_ranges) {
-            Ok(r) => r,
-            Err(_) => coalesce(&c, ranges, max_ranges)?,
-        };
+        ranges = coalesce_with_stub_headroom(&c, ranges, max_ranges)?;
     }
     let mut ordered = c.images.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|i| i.address);
@@ -1333,7 +1367,7 @@ pub fn pack(
     let exec_range_count = ranges.iter().filter(|r| r.data_offset.is_none()).count();
     let max_fast_svc_pages = limit
         .map(|m| ((m.saturating_sub(64) / 56) as usize).saturating_sub(exec_range_count + 7))
-        .unwrap_or(16);
+        .unwrap_or(80);
     let mut fast_svc_pool = FastSvcStubPool::new(&c, &ranges, max_fast_svc_pages);
     let mut cssc_rewritten: usize = 0;
     let mut cssc_skipped: usize = 0;
@@ -1427,35 +1461,7 @@ pub fn pack(
                             format!("mov x{reg}, #0"),
                         ))
                     } else if pac_mode == pacstrip::PacMode::Strip
-                        && ((w & 0x7fe0_f000) == 0x1ac0_6000
-                            || (w & 0x7ff0_0000) == 0x11c0_0000
-                            || (w & 0x7fff_fc00) == 0x5ac0_1800)
-                        && image.as_deref().is_some_and(|p| {
-                            p.contains("CoreFoundation.framework")
-                                || p.contains("CoreServicesStore.framework")
-                                || p.contains("libsystem_malloc.dylib")
-                                || p.contains("libdispatch.dylib")
-                                || p.contains("libsystem_c.dylib")
-                                || p == "/usr/lib/dyld"
-                                || p.contains("vImage.framework")
-                                || p.contains("libcompression.dylib")
-                                || p.contains("libc++abi.dylib")
-                                || p.contains("libFontParser.dylib")
-                                || p.contains("IconServices.framework")
-                                || p.contains("CoreGraphics.framework")
-                                || p.contains("Foundation.framework")
-                                || p.contains("SpringBoardHome.framework")
-                                || p.contains("CoreSVG.framework")
-                                || p.contains("CMCapture.framework")
-                                || p.contains("QuartzCore.framework")
-                                || p.contains("libswiftCore.dylib")
-                                || p.contains("libicucore.A.dylib")
-                                || p.contains("CoreServicesInternal.framework")
-                                || p.contains("AccessibilityUtilities.framework")
-                                || p.contains("AXCoreUtilities.framework")
-                                || p.contains("CoreImage.framework")
-                                || p.contains("libobjc.A.dylib")
-                        })
+                        && decode_cssc(w).is_some()
                     {
                         match fast_svc_pool.alloc_cssc_stub(at - c.preferred_base, w) {
                             Some((branch_insn, stub_off)) => {
@@ -1529,7 +1535,8 @@ pub fn pack(
     );
     let mut range_pieces: Vec<(Range, PathBuf)> =
         ranges.into_iter().zip(piece_paths).collect();
-    for (k, stub_page) in fast_svc_pool.pages.into_iter().enumerate() {
+    for (k, mut stub_page) in fast_svc_pool.pages.into_iter().enumerate() {
+        stub_page.trim_unused_pages();
         let sha = hash(&stub_page.bytes);
         let piece = out.join(format!("pages-fastsvc-{k:02}.bin"));
         write(&piece, &stub_page.bytes)?;
@@ -2552,9 +2559,8 @@ mod tests {
         assert_eq!(branch(0x1000, 0x94000004), Some(0x1010));
         assert_eq!(branch(0x1000, 0xd61f0200), None);
     }
-    #[test]
-    fn selection_cannot_merge_across_rx_mapping_boundaries() {
-        let c = CacheSet {
+    fn two_rx_mappings() -> CacheSet {
+        CacheSet {
             architecture: "arm64e".into(),
             platform: 2,
             os_version: 27 << 16,
@@ -2592,7 +2598,12 @@ mod tests {
                     },
                 ],
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn selection_cannot_merge_across_rx_mapping_boundaries() {
+        let c = two_rx_mappings();
         let ranges = merge(
             &c,
             &[(0x180000000, 0x180004000), (0x18000c000, 0x180010000)],
@@ -2600,6 +2611,175 @@ mod tests {
         )
         .unwrap();
         assert!(coalesce(&c, ranges, 1).is_err());
+    }
+
+    #[test]
+    fn stub_headroom_uses_first_feasible_budget() {
+        let mut c = two_rx_mappings();
+        c.region_size = 100 * PAGE;
+        c.files[0].size = c.region_size;
+        c.files[0].mappings.truncate(1);
+        c.files[0].mappings[0].size = c.region_size;
+        let spans: Vec<_> = (0..50)
+            .map(|i| {
+                let start = c.preferred_base + i * 2 * PAGE;
+                (start, start + PAGE)
+            })
+            .collect();
+        let mut ranges = merge(&c, &spans, true).unwrap();
+        assert_eq!(ranges.len(), 50);
+        let merged = coalesce_with_stub_headroom(&c, ranges.clone(), 100).unwrap();
+        assert_eq!(merged.len(), 20);
+        // A 4096-byte PHDR limit leaves 61 ranges. Block joins to force each fallback.
+        for (blocked, expected) in [(0, 13), (13, 37), (37, 49), (49, 50)] {
+            for r in &mut ranges[..blocked] {
+                r.protection = 1;
+            }
+            let merged = coalesce_with_stub_headroom(&c, ranges.clone(), 61).unwrap();
+            assert_eq!(merged.len(), expected);
+        }
+    }
+
+    fn cssc_pool(size: u64) -> FastSvcStubPool {
+        FastSvcStubPool {
+            free_gaps: vec![(PAGE, PAGE + size)],
+            pages: Vec::new(),
+            rewritten_sites: 0,
+            max_pages: 1,
+        }
+    }
+
+    #[test]
+    fn stub_page_trim_preserves_used_pages() {
+        let size = 0x40_0000;
+        let mut pool = cssc_pool(size);
+        let (_, cssc) = pool.alloc_cssc_stub(0x100_0000, 0x5ac0_2000).unwrap();
+        let (_, svc) = pool.alloc_stub(0x100_0004).unwrap();
+        let page = &mut pool.pages[0];
+        assert_eq!(page.bytes.len() as u64, size);
+        assert_eq!(cssc, page.offset + (FAST_SVC_COMMON_TRAMPOLINE.len() * 4) as u64);
+        assert_eq!(svc + 12, page.offset + page.next_slot as u64);
+        let prefix = page.bytes[..page.next_slot].to_vec();
+        page.trim_unused_pages();
+        assert_eq!(page.bytes.len() as u64, PAGE);
+        assert_eq!(&page.bytes[..page.next_slot], prefix.as_slice());
+
+        let mut full = FastSvcStubPage::new(PAGE, size);
+        full.next_slot = full.bytes.len();
+        full.trim_unused_pages();
+        assert_eq!(full.bytes.len() as u64, size);
+        full.next_slot = PAGE as usize + 4;
+        full.trim_unused_pages();
+        assert_eq!(full.bytes.len() as u64, 2 * PAGE);
+    }
+
+    // Check both B instructions and return the body, excluding the final B.
+    fn cssc_body(insn: u32) -> Vec<u32> {
+        let site = 0x10_0000;
+        let mut pool = cssc_pool(PAGE);
+        let (entry, stub) = pool.alloc_cssc_stub(site, insn).unwrap();
+        assert_eq!(entry & 0xfc00_0000, 0x1400_0000);
+        assert_eq!(branch(site, entry), Some(stub));
+        let page = &pool.pages[0];
+        let slot = (stub - page.offset) as usize;
+        let mut words: Vec<_> = page.bytes[slot..page.next_slot]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let back = words.pop().unwrap();
+        assert_eq!(back & 0xfc00_0000, 0x1400_0000);
+        assert_eq!(branch(stub + words.len() as u64 * 4, back), Some(site + 4));
+        words
+    }
+
+    #[test]
+    fn cssc_abs_cnt_and_ctz_encodings() {
+        for sf in [0u32, 0x8000_0000] {
+            // ABS w16, w16 / x16, x16 forces scratch x17.
+            let asr = if sf == 0 { 0x131f_7e11 } else { 0x937f_fe11 };
+            assert_eq!(
+                cssc_body(sf | 0x5ac0_2210),
+                [
+                    0xd102_43ff, 0xf900_03f1, asr, sf | 0x4a11_0210,
+                    sf | 0x4b11_0210, 0xf940_03f1, 0x9102_43ff,
+                ]
+            );
+            let fmov = if sf == 0 { 0x1e27_0040 } else { 0x9e67_0040 };
+            assert_eq!(
+                cssc_body(sf | 0x5ac0_1c41),
+                [
+                    0xd102_43ff, 0x3d80_03e0, fmov, 0x0e20_5800, 0x0e31_b800,
+                    0x0e01_3c01, 0x3dc0_03e0, 0x9102_43ff,
+                ]
+            );
+            assert_eq!(
+                cssc_body(sf | 0x5ac0_1841),
+                [sf | 0x5ac0_0041, sf | 0x5ac0_1021]
+            );
+        }
+        // Distinct registers: SUB reads the EOR result, not the original input.
+        assert_eq!(
+            &cssc_body(0xdac0_2041)[2..5],
+            &[0x937f_fc50, 0xca10_0041, 0xcb10_0021]
+        );
+        assert_eq!(cssc_body(0x5ac0_1be1), [0x5ac0_03e1, 0x5ac0_1021]);
+    }
+
+    #[test]
+    fn cssc_minmax_preserves_nzcv_and_red_zone() {
+        // d=1, n=2, m=3. Signed immediates -128 and -1 require MOVN.
+        for sf in [0u32, 0x8000_0000] {
+            for (reg, imm, mov, cc) in [
+                (0x1ac3_6041, 0x11c2_0041, 0x1280_0ff1, 0xc000), // smax -128
+                (0x1ac3_6441, 0x11c7_fc41, 0x5280_1ff1, 0x8000), // umax 255
+                (0x1ac3_6841, 0x11cb_fc41, 0x1280_0011, 0xb000), // smin -1
+                (0x1ac3_6c41, 0x11ce_0041, 0x5280_1011, 0x3000), // umin 128
+            ] {
+                assert_eq!(
+                    cssc_body(sf | reg),
+                    [
+                        0xd102_43ff, 0xf900_03f0, 0xd53b_4210, 0xf900_07f0,
+                        sf | 0x6b03_005f, sf | 0x1a83_0041 | cc, 0xf940_07f0,
+                        0xd51b_4210, 0xf940_03f0, 0x9102_43ff,
+                    ]
+                );
+                assert_eq!(
+                    cssc_body(sf | imm),
+                    [
+                        0xd102_83ff, 0xa900_47f0, 0xd53b_4210, 0xf900_0bf0,
+                        sf | mov, sf | 0x6b11_005f, sf | 0x1a91_0041 | cc,
+                        0xf940_0bf0, 0xd51b_4210, 0xa940_47f0, 0x9102_83ff,
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cssc_page_budget_and_branch_limits() {
+        let site = 0x100_0000;
+        for size in [0x40_0000, 0x10_0000, 0x4_0000, 0x1_0000, PAGE] {
+            let mut pool = cssc_pool(size);
+            assert!(pool.alloc_cssc_stub(site, 0x5ac0_1000).is_none()); // CLZ
+            assert!(pool.alloc_cssc_stub(site, 0x5ac0_2000).is_some());
+            assert_eq!(pool.pages[0].bytes.len() as u64, size);
+            pool.pages[0].next_slot = size as usize - 12;
+            pool.free_gaps.push((site + PAGE, site + 2 * PAGE));
+            assert!(pool.alloc_cssc_stub(site, 0x5ac0_1c00).is_none());
+            assert!(pool.alloc_cssc_stub(site, 0x5ac0_1800).is_some());
+            assert_eq!(pool.pages[0].next_slot, size as usize);
+            assert_eq!(pool.rewritten_sites, 2);
+        }
+        let mut pool = cssc_pool(PAGE);
+        let far = FAST_SVC_MAX_BRANCH_DIST + 2 * PAGE;
+        assert!(pool.alloc_cssc_stub(far, 0x5ac0_1800).is_none());
+        assert!(pool.pages.is_empty());
+        let span = 128 * 1024 * 1024;
+        assert_eq!(encode_arm64_b(span, 0), Some(0x1600_0000));
+        assert_eq!(encode_arm64_b(0, span - 4), Some(0x15ff_ffff));
+        assert_eq!(encode_arm64_b(0, span), None);
+        assert_eq!(encode_arm64_b(span + 4, 0), None);
+        assert_eq!(encode_arm64_b(0, 2), None);
     }
 
     #[test]
