@@ -437,7 +437,9 @@ struct SimulatorRunner {
     this.isDuoMode = true;
     this.duoHostClass = this.fitBootPanel ? 'native-wide-fold' :
       classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
-    const posture = queryCurrentPosture();
+    // Keep the stable 1398x2034 Duo panel on Pura X Max: the 2853x2007 inner
+    // panel stretches boot artwork and yields an incomplete SpringBoard layout.
+    const posture = this.fitBootPanel ? DUO_POSTURE_FOLDED : queryCurrentPosture();
     const panel = resolveDuoDisplayForPosture(posture);
     this.duoFrameLandscape = panel.width > panel.height;
     this.manualLandscape = this.duoFrameLandscape;
