@@ -11,6 +11,7 @@ import { HostLocationFix, simulatorHardwareBridge } from '../model/SimulatorHard
 import { DuoViewportRect, fitDuoWindow, fitsBootPanel } from '../model/DuoViewport';
 import {
   DUO_MODEL,
+  DUO_POSTURE_EXPANDED,
   DUO_POSTURE_FOLDED,
   DuoCreaseRectPt,
   DuoHostBridge,
@@ -429,6 +430,40 @@ struct SimulatorRunner {
     } catch (_) {}
   }
 
+  private duoPostureFilePath(filesDir: string): string {
+    return `${filesDir}/duo_posture.json`;
+  }
+
+  private loadSavedDuoPosture(filesDir: string): number | undefined {
+    try {
+      const p = this.duoPostureFilePath(filesDir);
+      if (!fs.accessSync(p)) {
+        return undefined;
+      }
+      const parsed = JSON.parse(fs.readTextSync(p)) as Record<string, Object>;
+      const raw = Number(parsed['posture']);
+      if (raw === DUO_POSTURE_FOLDED || raw === DUO_POSTURE_EXPANDED) {
+        return raw;
+      }
+    } catch (_) {}
+    return undefined;
+  }
+
+  private saveDuoPosture(posture: number): void {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
+      const normalized = posture === DUO_POSTURE_FOLDED ? DUO_POSTURE_FOLDED : DUO_POSTURE_EXPANDED;
+      const p = this.duoPostureFilePath(filesDir);
+      const f = fs.openSync(p, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, JSON.stringify({ posture: normalized }));
+      } finally {
+        fs.closeSync(f);
+      }
+    } catch (_) {}
+  }
+
   private enableDuoMode(): void {
     if (this.isDuoMode) {
       return;
@@ -437,13 +472,22 @@ struct SimulatorRunner {
     this.isDuoMode = true;
     this.duoHostClass = this.fitBootPanel ? 'native-wide-fold' :
       classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
-    // Keep the stable 1398x2034 Duo panel on Pura X Max: the 2853x2007 inner
-    // panel stretches boot artwork and yields an incomplete SpringBoard layout.
-    const posture = this.fitBootPanel ? DUO_POSTURE_FOLDED : queryCurrentPosture();
+    // Booting the landscape Duo panel on HOP-AL00 crops and inverts the
+    // home screen. Keep one portrait guest panel even on an expanded boot.
+    let savedPosture: number | undefined = undefined;
+    if (!this.fitBootPanel && !isFoldableDevice()) {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
+      savedPosture = this.loadSavedDuoPosture(filesDir);
+    }
+    const posture = this.fitBootPanel
+      ? DUO_POSTURE_FOLDED
+      : (savedPosture !== undefined ? savedPosture : queryCurrentPosture());
     const panel = resolveDuoDisplayForPosture(posture);
     this.duoFrameLandscape = panel.width > panel.height;
     this.manualLandscape = this.duoFrameLandscape;
     this.duoPosture = posture;
+    this.duoCommittedPosture = posture;
     this.duoHingeAngle = defaultAngleForPosture(posture);
     this.duoDetentBucket = this.duoDetentBucketForAngle(this.duoHingeAngle);
     this.syncDuoCreaseFromHost();
@@ -616,6 +660,9 @@ struct SimulatorRunner {
         committedDisplay.height !== nextDisplay.height ||
         this.duoCommittedPosture !== nextPosture;
       this.duoCommittedPosture = nextPosture;
+      if (!this.fitBootPanel && !isFoldableDevice() && committedChanged) {
+        this.saveDuoPosture(nextPosture);
+      }
       this.pushDuoStateToNative(committedChanged);
     }
   }

@@ -292,63 +292,18 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
         && prev_h >= 64
         && (prev_w <= prev_h) != (new_w <= new_h);
     if duo_panel_switched {
-        let procs = super::vpm_proc::snapshot_processes();
-        let has_live_bb = procs.iter().any(|p| {
-            !p.exited
-                && p.pid > 1
-                && p.executable.rsplit('/').next() == Some("backboardd")
-        });
-        if has_live_bb {
-            if let Some(root) = ios_root_for_reconfig {
-                let mg_cache = root.join(
-                    "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
-                );
-                let _ = std::fs::remove_file(&mg_cache);
-                let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
-            }
-            let epoch = DUO_RECONFIG_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            let _ = std::thread::Builder::new()
-                .name("duo-reconfig".into())
-                .spawn(move || {
-                    // Debounce rapid hinge-slider drags before hot-reconfiguring display.
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    if DUO_RECONFIG_EPOCH.load(Ordering::Acquire) != epoch {
-                        return;
-                    }
-                    // Guarantee IOKit display timing + MobileGestalt invalidation even if
-                    // `set_display_geometry`'s non-blocking `try_write()` contended.
-                    let reconfig_root = {
-                        let mut reg = registry_lock().write().unwrap_or_else(|e| e.into_inner());
-                        if reg.loaded {
-                            sync_display_timing(&mut reg);
-                        }
-                        reg.ios_root.clone()
-                    };
-                    if let Some(root) = reconfig_root {
-                        let mg_cache = root.join(
-                            "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
-                        );
-                        let _ = std::fs::remove_file(&mg_cache);
-                        let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
-                    }
-                    let snap = super::vpm_proc::snapshot_processes();
-                    for p in &snap {
-                        if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("backboardd") {
-                            let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(600));
-                    if DUO_RECONFIG_EPOCH.load(Ordering::Acquire) != epoch {
-                        return;
-                    }
-                    let snap2 = super::vpm_proc::snapshot_processes();
-                    for p in &snap2 {
-                        if !p.exited && p.pid > 1 && p.executable.rsplit('/').next() == Some("SpringBoard") {
-                            let _ = super::vpm_proc::kill_guest_process(p.pid, 9);
-                        }
-                    }
-                });
+        // Invalidate stale MobileGestalt cache so the next launch picks up the
+        // new Duo panel geometry without killing live backboardd/SpringBoard
+        // (launchd does not reliably respawn SpringBoard after runningboardd
+        // kills it, which left the device stuck on a spinner forever).
+        if let Some(root) = ios_root_for_reconfig {
+            let mg_cache = root.join(
+                "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+            );
+            let _ = std::fs::remove_file(&mg_cache);
+            let _ = std::fs::remove_file(root.join("private/var/.mg_cache_mode_v1"));
         }
+        let _ = DUO_RECONFIG_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
 }
 static PANEL_ON: AtomicBool = AtomicBool::new(true);
@@ -1781,6 +1736,7 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
             ("NormalModeHeight", OsValue::num32(h)),
             ("NormalModeWidth", OsValue::num32(w)),
             ("DotPitch", OsValue::num32(ppi)),
+            ("IOFBTransform", OsValue::num32(if w > h { 0 } else { 3 })),
             (
                 "TimingElements",
                 OsValue::Array(vec![OsValue::dict(vec![
@@ -1865,9 +1821,10 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         USAGE_DEVICE_ORIENTATION,
         false,
     );
+    let init_scale = u32::from(render_display_metrics().display_scale);
     let mut chosen_props = vec![(
         "display-scale".to_string(),
-        OsValue::data(3u32.to_le_bytes().to_vec()),
+        OsValue::data(init_scale.to_le_bytes().to_vec()),
     )];
     ensure_chosen_demoted_fuses(&mut chosen_props);
     let chosen = RegNode {
@@ -2039,37 +1996,24 @@ fn node_conforms(node: &RegNode, cls: &str) -> bool {
 }
 
 fn post_process_registry(reg: &mut SimRegistry) {
-    let ppi = PANEL_PPI.load(Ordering::Acquire);
-    let scale: u8 = if ppi > 0 && ppi < 260 { 2 } else { 3 };
+    let scale = render_display_metrics().display_scale;
     for n in &mut reg.nodes {
         if n.name == "chosen" {
             if let Some(d) = n.props.as_dict_mut() {
-                if scale != 3 {
-                    for (k, val) in d.iter_mut() {
-                        if k == "display-scale" {
-                            if let OsValue::Data(bytes) = val {
-                                if bytes.len() == 4 {
-                                    bytes[0] = scale;
-                                }
-                            }
-                        }
-                    }
-                }
+                dict_set(
+                    d,
+                    "display-scale",
+                    OsValue::data(u32::from(scale).to_le_bytes().to_vec()),
+                );
                 ensure_chosen_demoted_fuses(d);
             }
         } else if n.name == "product" {
             if let Some(d) = n.props.as_dict_mut() {
-                if scale != 3 {
-                    for (k, val) in d.iter_mut() {
-                        if k == "artwork-scale-factor" {
-                            if let OsValue::Data(bytes) = val {
-                                if bytes.len() == 4 {
-                                    bytes[0] = scale;
-                                }
-                            }
-                        }
-                    }
-                }
+                dict_set(
+                    d,
+                    "artwork-scale-factor",
+                    OsValue::data(u32::from(scale).to_le_bytes().to_vec()),
+                );
                 let machine = crate::darwin::sysctl::current_machine();
                 let (marketing, subtype, island_loc, idiom) =
                     device_profile_for_machine(&machine);
@@ -2338,30 +2282,22 @@ fn sync_display_timing(reg: &mut SimRegistry) {
     for n in &mut reg.nodes {
         if n.name == "chosen" {
             if let Some(d) = n.props.as_dict_mut() {
-                for (k, val) in d.iter_mut() {
-                    if k == "display-scale" {
-                        if let OsValue::Data(bytes) = val {
-                            if bytes.len() == 4 {
-                                bytes[0] = metrics.display_scale;
-                            }
-                        }
-                    }
-                }
+                dict_set(
+                    d,
+                    "display-scale",
+                    OsValue::data(u32::from(metrics.display_scale).to_le_bytes().to_vec()),
+                );
             }
             continue;
         }
         if n.name == "product" {
             if let Some(d) = n.props.as_dict_mut() {
                 let scale = u32::from(metrics.display_scale);
-                for (k, val) in d.iter_mut() {
-                    if k == "artwork-scale-factor" {
-                        if let OsValue::Data(bytes) = val {
-                            if bytes.len() == 4 {
-                                bytes[0] = metrics.display_scale;
-                            }
-                        }
-                    }
-                }
+                dict_set(
+                    d,
+                    "artwork-scale-factor",
+                    OsValue::data(scale.to_le_bytes().to_vec()),
+                );
                 if crate::darwin::sysctl::is_iphone_duo() {
                     let is_outer = PANEL_WIDTH.load(Ordering::Acquire)
                         <= PANEL_HEIGHT.load(Ordering::Acquire);
