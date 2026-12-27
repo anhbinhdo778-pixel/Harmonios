@@ -64,6 +64,7 @@ interface SimulatorBrightnessPayload {
   brightness: number;
   seq: number;
   landscape?: boolean;
+  orientation?: number;
 }
 
 interface SimWebViewSnapshot {
@@ -344,6 +345,7 @@ struct SimulatorRunner {
   @State fitBootPanel: boolean = false;
   @State duoFrameLandscape: boolean = false;
   @State private manualLandscape: boolean = false;
+  @State private assistiveOrientation: number = 1;
   private duoDetentBucket: number = 3;
   private duoCommittedPosture: number = DUO_POSTURE_FOLDED;
   private duoAnimTimer: number = -1;
@@ -961,6 +963,15 @@ struct SimulatorRunner {
     } catch (_) {}
   }
 
+  private mapAssistivePoint(x: number, y: number, orientation: number): number[] {
+    switch (orientation) {
+      case 2: return [1 - x, 1 - y];
+      case 3: return [1 - y, x];
+      case 4: return [y, 1 - x];
+      default: return [x, y];
+    }
+  }
+
   private dispatchAssistiveSwipe(
     x0: number,
     y0: number,
@@ -973,14 +984,17 @@ struct SimulatorRunner {
     if (!rt?.dispatchIosSimulatorTouch) {
       return;
     }
-    // Match load_probe.cpp: use actual frame/window orientation, not pending manual intent.
+    // Keep both endpoints in the same orientation for the entire swipe.
     const hostLandscape = this.surfaceWidthPx > this.surfaceHeightPx;
     const nativeLandscape = this.isDuoMode && this.duoPosture !== DUO_POSTURE_FOLDED;
     const rotateSwipe = (this.duoFrameLandscape || hostLandscape) && !nativeLandscape;
-    const startX = rotateSwipe ? 1 - y0 : x0;
-    const startY = rotateSwipe ? x0 : y0;
-    const endX = rotateSwipe ? 1 - y1 : x1;
-    const endY = rotateSwipe ? x1 : y1;
+    const orientation = this.isIpadMode ? this.assistiveOrientation : (rotateSwipe ? 3 : 1);
+    const start = this.mapAssistivePoint(x0, y0, orientation);
+    const end = this.mapAssistivePoint(x1, y1, orientation);
+    const startX = start[0];
+    const startY = start[1];
+    const endX = end[0];
+    const endY = end[1];
     const steps = Math.max(6, Math.round(durationMs / 16));
     const stepMs = Math.max(8, Math.round(durationMs / steps));
     rt.dispatchIosSimulatorTouch(0, 0, startX, startY);
@@ -1310,14 +1324,20 @@ struct SimulatorRunner {
           if (br && br.seq > 0) {
             simulatorHardwareBridge.applyGuestBrightness(br.brightness, br.seq);
           }
-          const guestLandscape = br?.landscape;
-          if (guestLandscape !== undefined && this.firstFramePresented &&
-            this.duoFrameLandscape !== guestLandscape) {
-            this.duoFrameLandscape = guestLandscape;
-            this.manualLandscape = guestLandscape;
+          const o = br?.orientation;
+          if (this.isIpadMode && o !== undefined && o >= 1 && o <= 4 && o !== this.assistiveOrientation) {
+            this.assistiveOrientation = o;
+            this.manualLandscape = (o === 3 || o === 4);
           }
-          if (guestLandscape !== undefined && this.firstFramePresented && guestLandscape !== this.lastLandscape) {
-            this.applyWindowOrientation(guestLandscape);
+          const guestLandscape = br?.landscape;
+          if (!this.isIpadMode && guestLandscape !== undefined && this.firstFramePresented) {
+            if (this.duoFrameLandscape !== guestLandscape) {
+              this.duoFrameLandscape = guestLandscape;
+              this.manualLandscape = guestLandscape;
+            }
+            if (guestLandscape !== this.lastLandscape) {
+              this.applyWindowOrientation(guestLandscape);
+            }
           }
           const wifiReqSeq = rt.getIosSimulatorWifiScanRequestSeq?.() ?? 0;
           if (wifiReqSeq > this.lastWifiScanRequestSeq) {
@@ -2011,6 +2031,8 @@ struct SimulatorRunner {
           isDuoExpanded: this.duoTargetExpanded,
           onToggleDuoPosture: () => { this.toggleDuoPostureFromAssistive(); },
           isLandscape: this.manualLandscape,
+          rotationAngle: !this.isIpadMode ? 0 : (this.assistiveOrientation === 3 ? 90 :
+            (this.assistiveOrientation === 4 ? -90 : (this.assistiveOrientation === 2 ? 180 : 0))),
           onToggleRotation: () => {
             // Only the poller changes the window once the guest presents the new orientation.
             this.manualLandscape = !this.manualLandscape;

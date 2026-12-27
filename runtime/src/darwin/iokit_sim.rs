@@ -653,6 +653,21 @@ pub extern "C" fn hm_iokit_panel_is_native_landscape() -> bool {
     pw > ph
 }
 
+#[no_mangle]
+pub extern "C" fn hm_iokit_current_orientation() -> u32 {
+    CURRENT_ORIENTATION.load(Ordering::Acquire).clamp(1, 6)
+}
+
+fn device_tree_product_name() -> &'static [u8] {
+    if crate::darwin::sysctl::is_ipad() {
+        b"iPad\0"
+    } else if crate::darwin::sysctl::is_watchos() {
+        b"Apple Watch\0"
+    } else {
+        b"iPhone\0"
+    }
+}
+
 fn apply_ipad_display_metrics(m: &mut ScaledDisplayMetrics) {
     m.display_scale = 2;
     m.effective_ppi = m.effective_ppi.min(326);
@@ -1858,9 +1873,10 @@ fn build_fallback_minimal_registry(reg: &mut SimRegistry) {
         parent: Some(2),
         children: Vec::new(),
     };
+    let product_name = device_tree_product_name();
     let mut product_props = vec![
-        ("product-name", OsValue::data(b"iPhone\0".to_vec())),
-        ("product-description", OsValue::data(b"iPhone\0".to_vec())),
+        ("product-name", OsValue::data(product_name.to_vec())),
+        ("product-description", OsValue::data(product_name.to_vec())),
         ("marketing-name", OsValue::data(marketing.to_vec())),
         ("artwork-device-idiom", OsValue::data(idiom.to_vec())),
         (
@@ -2091,9 +2107,10 @@ fn post_process_registry(reg: &mut SimRegistry) {
         if entry_from_path(reg, "IODeviceTree:/product").is_none() {
             let machine = crate::darwin::sysctl::current_machine();
             let (marketing, subtype, island_loc, idiom) = device_profile_for_machine(&machine);
+            let product_name = device_tree_product_name();
             let mut prod_props = vec![
-                ("product-name", OsValue::data(b"iPhone\0".to_vec())),
-                ("product-description", OsValue::data(b"iPhone\0".to_vec())),
+                ("product-name", OsValue::data(product_name.to_vec())),
+                ("product-description", OsValue::data(product_name.to_vec())),
                 ("marketing-name", OsValue::data(marketing.to_vec())),
                 ("artwork-device-idiom", OsValue::data(idiom.to_vec())),
                 (

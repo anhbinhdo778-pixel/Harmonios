@@ -741,6 +741,90 @@ fn seed_iconservices_feature_flags(ios_root: &Path, var_dir: &Path) {
     }
 }
 
+fn is_home_screen_widget(icon: &plist::Value) -> bool {
+    let Some(dict) = icon.as_dictionary() else {
+        return false;
+    };
+    if dict.contains_key("iconLists")
+        || dict.get("listType").and_then(|v| v.as_string()) == Some("folder")
+    {
+        return false;
+    }
+    dict.get("elements").and_then(|v| v.as_array()).is_some()
+        || dict.contains_key("widgetIdentifier")
+        || dict.contains_key("gridSize")
+        || dict.get("iconType").and_then(|v| v.as_string()).is_some_and(|kind| {
+            kind == "custom" || kind.to_ascii_lowercase().contains("widget")
+        })
+}
+
+fn remove_home_screen_widgets(state: &mut plist::Value) -> bool {
+    let Some(pages) = state
+        .as_dictionary_mut()
+        .and_then(|dict| dict.get_mut("iconLists"))
+        .and_then(|lists| lists.as_array_mut())
+    else {
+        return false;
+    };
+    let mut changed = false;
+    pages.retain_mut(|page| {
+        let Some(icons) = page.as_array_mut() else {
+            return true;
+        };
+        let before = icons.len();
+        icons.retain(|icon| !is_home_screen_widget(icon));
+        changed |= icons.len() != before;
+        for icon in icons.iter_mut() {
+            changed |= remove_home_screen_widgets(icon);
+        }
+        before == 0 || !icons.is_empty()
+    });
+    if changed && pages.is_empty() {
+        pages.push(plist::Value::Array(Vec::new()));
+    }
+    changed
+}
+
+fn sync_home_screen_widgets(ios_root: &Path, var_dir: &Path) {
+    let config = ios_root.join("System/Library/Caches/harmonios/features.json");
+    let enabled = std::fs::read(config)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("widgetsEnabled").and_then(|flag| flag.as_bool()))
+        .unwrap_or(false);
+    let dir = var_dir.join("mobile/Library/SpringBoard");
+    for name in ["IconState.plist", "DesiredIconState.plist"] {
+        let path = dir.join(name);
+        let backup = dir.join(format!("{name}.with_widgets.bak"));
+        if enabled {
+            if backup.is_file() {
+                // Same-directory rename restores the original bytes and consumes the backup.
+                let _ = std::fs::rename(&backup, &path);
+            }
+            continue;
+        }
+        let Ok(mut state) = plist::Value::from_file(&path) else {
+            continue;
+        };
+        if !remove_home_screen_widgets(&mut state) {
+            continue;
+        }
+        // Publish only complete files, including the first backup, across interrupted boots.
+        let temp = dir.join(format!("{name}.widgets.tmp"));
+        if !backup.is_file()
+            && std::fs::copy(&path, &temp)
+                .and_then(|_| std::fs::rename(&temp, &backup))
+                .is_err()
+        {
+            let _ = std::fs::remove_file(&temp);
+            continue;
+        }
+        if state.to_file_binary(&temp).is_err() || std::fs::rename(&temp, &path).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+}
+
 /// Heal or seed Control Center `ModuleConfiguration.plist` and `ControlsIconState.plist`.
 fn seed_control_center(var_dir: &Path) {
     let cc_dir = var_dir.join("mobile/Library/ControlCenter");
@@ -1791,6 +1875,7 @@ systemusers:*:299:mobile\n",
 
     // 9. Heal or seed Control Center `ModuleConfiguration.plist` and `ControlsIconState.plist`.
     seed_control_center(&var_dir);
+    sync_home_screen_widgets(ios_root, &var_dir);
 
     // 10. Automatically invalidate `com.apple.MobileGestalt.plist` whenever the
     // active virtual display geometry or `@2x`/`@3x` backing scale changess
@@ -2293,6 +2378,66 @@ fn repair_missing_loctable_lproj_dirs(ios_root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_screen_widgets_preserve_apps_folders_and_today_lists() {
+        let mut state = plist::to_value(&serde_json::json!({
+            "iconLists": [
+                [{"elements": []}, {"iconType": "custom"}],
+                ["app", {"listType": "folder", "gridSize": 2},
+                 {"iconLists": [["nested", {"widgetIdentifier": "weather"}]], "gridSize": 3},
+                 {"iconType": "largeWidget"}, {"gridSize": 4}]
+            ],
+            "todayList": [{"elements": []}],
+            "favoriteTodayList": ["favorite"]
+        })).unwrap();
+        assert!(remove_home_screen_widgets(&mut state));
+        assert_eq!(state, plist::to_value(&serde_json::json!({
+            "iconLists": [["app", {"listType": "folder", "gridSize": 2},
+                           {"iconLists": [["nested"]], "gridSize": 3}]],
+            "todayList": [{"elements": []}],
+            "favoriteTodayList": ["favorite"]
+        })).unwrap());
+        assert!(!remove_home_screen_widgets(&mut state));
+    }
+
+    #[test]
+    fn home_screen_widgets_restore_original_bytes_when_enabled() {
+        let root = std::env::temp_dir().join(format!("hm_widgets_{}", std::process::id()));
+        let var = root.join("private/var");
+        let dir = var.join("mobile/Library/SpringBoard");
+        let config = root.join("System/Library/Caches/harmonios/features.json");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let names = ["IconState.plist", "DesiredIconState.plist"];
+        let original = plist::to_value(&serde_json::json!({
+            "iconLists": [[{"elements": []}]]
+        })).unwrap();
+        for name in names {
+            original.to_file_xml(dir.join(name)).unwrap();
+        }
+        let bytes = std::fs::read(dir.join(names[0])).unwrap();
+        sync_home_screen_widgets(&root, &var);
+        for name in names {
+            let path = dir.join(name);
+            assert!(std::fs::read(&path).unwrap().starts_with(b"bplist00"));
+            assert_eq!(
+                plist::Value::from_file(&path).unwrap(),
+                plist::to_value(&serde_json::json!({"iconLists": [[]]})).unwrap()
+            );
+            // SpringBoard may regenerate widgets while the feature is still off.
+            original.to_file_binary(path).unwrap();
+        }
+        sync_home_screen_widgets(&root, &var);
+        std::fs::write(config, br#"{"widgetsEnabled":true}"#).unwrap();
+        sync_home_screen_widgets(&root, &var);
+        for name in names {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), bytes);
+            assert!(!dir.join(format!("{name}.with_widgets.bak")).exists());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn streaming_csstore_scanner_matches_across_chunk_boundary_and_case() {

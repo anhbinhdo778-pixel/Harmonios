@@ -123,6 +123,7 @@ void hm_iokit_set_present_callback(HmPresentSurfaceCallback cb);
 void hm_iokit_set_gpu_present_callback(HmPresentGpuSurfaceCallback cb);
 uint32_t hm_iokit_front_surface_id();
 bool hm_iokit_panel_is_native_landscape();
+uint32_t hm_iokit_current_orientation();
 void hm_iokit_hid_touch(uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns);
 void hm_iokit_hid_button(uint32_t usage_page, uint32_t usage, bool down, uint64_t time_ns);
 void hm_iokit_hid_scroll(float dx, float dy, uint64_t time_ns);
@@ -3956,4 +3957,9 @@ extern "C" uint64_t hm_vpm_presented_frame_count()
 bool hm_ios_simulator_is_landscape()
 {
     return hm_metal_objc_swapchain_is_landscape();
+}
+
+extern "C" __attribute__((visibility("default"))) uint32_t hm_ios_simulator_get_orientation()
+{
+    return hm_iokit_current_orientation();
 }

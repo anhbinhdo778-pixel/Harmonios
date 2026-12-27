@@ -7,6 +7,7 @@ export struct AssistiveTouchOverlay {
   @Prop isDuoExpanded: boolean = false;
   onToggleDuoPosture: () => void = () => {};
   @Prop isLandscape: boolean = false;
+  @Prop rotationAngle: number = 0;
   @Prop hostViewportW: number = 400;
   @Prop hostViewportH: number = 840;
 
@@ -345,6 +346,7 @@ export struct AssistiveTouchOverlay {
         y: (!this.menuOpen && this.ballPressed) ? 1.15 : 1.0,
       })
       .opacity(this.menuOpen ? 1.0 : (this.ballIdle ? 0.42 : 0.96))
+      .rotate({ angle: this.rotationAngle, centerX: '50%', centerY: '50%' })
       .position({
         x: this.menuOpen
           ? Math.max(8, (this.hostViewportW - 286) / 2)

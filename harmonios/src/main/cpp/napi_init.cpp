@@ -9,6 +9,7 @@
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
 extern "C" {
+uint32_t hm_ios_simulator_get_orientation();
 size_t hm_docpicker_poll_request(uint64_t handle, char *outJson, size_t capacity);
 bool hm_docpicker_post_result(uint64_t handle, uint64_t requestId, bool cancelled, const char *pathsJson);
 size_t hm_share_poll_request(uint64_t handle, char *outJson, size_t capacity);
@@ -1657,13 +1658,15 @@ napi_value GetIosSimulatorBrightness(napi_env env, napi_callback_info)
     const float brightness = hm_vpm_hw_get_brightness(&seq);
     napi_value out;
     napi_create_object(env, &out);
-    napi_value brVal, seqVal, landVal;
+    napi_value brVal, seqVal, landVal, orientationVal;
     napi_create_double(env, static_cast<double>(brightness), &brVal);
     napi_create_double(env, static_cast<double>(seq), &seqVal);
     napi_get_boolean(env, hm_ios_simulator_is_landscape(), &landVal);
+    napi_create_uint32(env, hm_ios_simulator_get_orientation(), &orientationVal);
     napi_set_named_property(env, out, "brightness", brVal);
     napi_set_named_property(env, out, "seq", seqVal);
     napi_set_named_property(env, out, "landscape", landVal);
+    napi_set_named_property(env, out, "orientation", orientationVal);
     return out;
 }
 
