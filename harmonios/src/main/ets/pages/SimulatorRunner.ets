@@ -334,6 +334,7 @@ struct SimulatorRunner {
   @State duoHostClass: DuoHostClass = 'adaptive-case';
   @State duoHingeAngle: number = 0;
   @State duoPosture: number = DUO_POSTURE_FOLDED;
+  @State duoTargetExpanded: boolean = false;
   @State duoCreaseRectPt: DuoCreaseRectPt = { x: 0, y: 0, width: 0, height: 0 };
   @State duoContainerWidthVp: number = 428;
   @State duoContainerHeightVp: number = 926;
@@ -364,11 +365,14 @@ struct SimulatorRunner {
   private hwSyncTimer: number = -1;
   private lastWifiScanRequestSeq: number = 0;
   private lastBtScanWantBits: number = 0;
-  private lastLandscape: boolean = false;
+  private lastLandscape: boolean | undefined = undefined;
+  private pendingOrientationTarget: boolean | undefined = undefined;
   private webViewPollTimer: number = -1;
   private simulatorStarted: boolean = false;
   private watchModel: string = '';
   private pendingOpenBundleId: string = '';
+  private pendingOpenAttempts: number = 0;
+  private nextOpenAttemptMs: number = 0;
   private iosRootDir: string = '';
   private isFirstBoot: boolean = true;
   private bootCompleted: boolean = false;
@@ -401,6 +405,9 @@ struct SimulatorRunner {
     this.duoContainerWidthVp = Math.max(1, this.surfaceWidthPx / Math.max(1, this.pixelRatio));
     this.duoContainerHeightVp = Math.max(1, this.surfaceHeightPx / Math.max(1, this.pixelRatio));
     this.detectWatchModeFromActiveVm();
+    if (this.isDuoMode && this.duoFrameLandscape) {
+      this.applyWindowOrientation(true);
+    }
     if (this.isDuoMode && !this.fitBootPanel) {
       this.startDuoHostBridge();
     }
@@ -449,7 +456,7 @@ struct SimulatorRunner {
     return undefined;
   }
 
-  private saveDuoPosture(posture: number): void {
+  private saveDuoPosture(posture: number): boolean {
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
@@ -461,7 +468,26 @@ struct SimulatorRunner {
       } finally {
         fs.closeSync(f);
       }
-    } catch (_) {}
+      return true;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'saveDuoPosture failed: %{public}s', String(err));
+      return false;
+    }
+  }
+
+  private toggleDuoPostureFromAssistive(): void {
+    // Repeated taps change the next boot target without resizing the live framebuffer.
+    const nextPosture = this.duoTargetExpanded ? DUO_POSTURE_FOLDED : DUO_POSTURE_EXPANDED;
+    const prompt = this.getUIContext().getPromptAction();
+    if (!this.saveDuoPosture(nextPosture)) {
+      prompt.showToast({ message: '保存屏幕选择失败，请重试' });
+      return;
+    }
+    this.duoTargetExpanded = nextPosture === DUO_POSTURE_EXPANDED;
+    const nextDisp = resolveDuoDisplayForPosture(nextPosture);
+    const panel = `${this.duoTargetExpanded ? '内屏' : '外屏'} (${nextDisp.width}×${nextDisp.height})`;
+    hilog.info(DOMAIN, TAG, 'AssistiveTouch toggleDuoPosture -> %{public}s', panel);
+    prompt.showToast({ message: `已切换至${panel}，重启模拟器生效` });
   }
 
   private enableDuoMode(): void {
@@ -472,17 +498,11 @@ struct SimulatorRunner {
     this.isDuoMode = true;
     this.duoHostClass = this.fitBootPanel ? 'native-wide-fold' :
       classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
-    // Booting the landscape Duo panel on HOP-AL00 crops and inverts the
-    // home screen. Keep one portrait guest panel even on an expanded boot.
-    let savedPosture: number | undefined = undefined;
-    if (!this.fitBootPanel && !isFoldableDevice()) {
-      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-      const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
-      savedPosture = this.loadSavedDuoPosture(filesDir);
-    }
-    const posture = this.fitBootPanel
-      ? DUO_POSTURE_FOLDED
-      : (savedPosture !== undefined ? savedPosture : queryCurrentPosture());
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const filesDir = ctx?.getApplicationContext()?.filesDir ?? '/data/storage/el2/base/files';
+    const savedPosture = this.loadSavedDuoPosture(filesDir);
+    const posture = savedPosture !== undefined ? savedPosture : queryCurrentPosture();
+    this.duoTargetExpanded = posture !== DUO_POSTURE_FOLDED;
     const panel = resolveDuoDisplayForPosture(posture);
     this.duoFrameLandscape = panel.width > panel.height;
     this.manualLandscape = this.duoFrameLandscape;
@@ -660,8 +680,8 @@ struct SimulatorRunner {
         committedDisplay.height !== nextDisplay.height ||
         this.duoCommittedPosture !== nextPosture;
       this.duoCommittedPosture = nextPosture;
-      if (!this.fitBootPanel && !isFoldableDevice() && committedChanged) {
-        this.saveDuoPosture(nextPosture);
+      if (!this.fitBootPanel && !isFoldableDevice() && committedChanged && this.saveDuoPosture(nextPosture)) {
+        this.duoTargetExpanded = nextPosture !== DUO_POSTURE_FOLDED;
       }
       this.pushDuoStateToNative(committedChanged);
     }
@@ -689,6 +709,8 @@ struct SimulatorRunner {
     const bid = raw !== undefined ? String(raw).trim() : '';
     if (bid.length > 0) {
       this.pendingOpenBundleId = bid;
+      this.pendingOpenAttempts = 0;
+      this.nextOpenAttemptMs = 0;
       this.flushPendingOpenApp();
     }
   }
@@ -698,17 +720,28 @@ struct SimulatorRunner {
   }
 
   private flushPendingOpenApp(): void {
-    if (this.pendingOpenBundleId.length === 0 || !this.bootCompleted || !this.runtime) {
+    if (this.pendingOpenBundleId.length === 0 || !this.bootCompleted ||
+      this.pendingOpenAttempts >= 4 || Date.now() < this.nextOpenAttemptMs) {
+      return;
+    }
+    const openFn = this.runtime?.openIosSimulatorApp;
+    if (!openFn) {
       return;
     }
     const bid = this.pendingOpenBundleId;
-    this.pendingOpenBundleId = '';
+    this.pendingOpenAttempts++;
     try {
-      this.runtime.openIosSimulatorApp?.(bid);
-      hilog.info(DOMAIN, TAG, 'Opened target app inside SimulatorRunner bundleId=%{public}s', bid);
+      if (openFn(bid) === false) {
+        throw new Error('Runtime rejected app open request');
+      }
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'openIosSimulatorApp failed for %{public}s: %{public}s', bid, String(err));
+      this.nextOpenAttemptMs = Date.now() + 500;
+      hilog.error(DOMAIN, TAG, 'openIosSimulatorApp failed for %{public}s (attempt %{public}d/4): %{public}s',
+        bid, this.pendingOpenAttempts, String(err));
+      return;
     }
+    this.pendingOpenBundleId = '';
+    hilog.info(DOMAIN, TAG, 'Dispatched pending app open request bundleId=%{public}s', bid);
   }
 
   aboutToDisappear(): void {
@@ -1220,11 +1253,36 @@ struct SimulatorRunner {
     } catch (_) {}
   }
 
+  private async applyWindowOrientation(landscape: boolean): Promise<void> {
+    if (this.pendingOrientationTarget !== undefined || this.lastLandscape === landscape) {
+      return;
+    }
+    this.pendingOrientationTarget = landscape;
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (!ctx) {
+        return;
+      }
+      const win = await window.getLastWindow(ctx);
+      const target = landscape ? window.Orientation.LANDSCAPE : window.Orientation.PORTRAIT;
+      await win.setPreferredOrientation(target);
+      this.lastLandscape = landscape;
+      hilog.info(DOMAIN, TAG, 'setPreferredOrientation -> %{public}d (guestLandscape=%{public}s)',
+        target, String(landscape));
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'applyWindowOrientation failed: %{public}s', String(err));
+    } finally {
+      this.pendingOrientationTarget = undefined;
+    }
+  }
+
   private startHardwareSyncPoller(): void {
     if (this.hwSyncTimer !== -1) {
       return;
     }
     this.hwSyncTimer = setInterval(() => {
+      // The boot poller stops at BOOT_READY. Allow one dispatch and up to three retries.
+      this.flushPendingOpenApp();
       const rt = this.runtime as SimulatorHwRuntimeExports | undefined;
       if (!rt) {
         return;
@@ -1244,23 +1302,7 @@ struct SimulatorRunner {
             this.manualLandscape = guestLandscape;
           }
           if (guestLandscape !== undefined && this.firstFramePresented && guestLandscape !== this.lastLandscape) {
-            this.lastLandscape = guestLandscape;
-            const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-            if (ctx) {
-              const target = guestLandscape
-                ? window.Orientation.LANDSCAPE
-                : window.Orientation.PORTRAIT;
-              window.getLastWindow(ctx).then((win) => {
-                hilog.info(DOMAIN, TAG,
-                  'setPreferredOrientation -> %{public}d (guestLandscape=%{public}s)',
-                  target, String(guestLandscape));
-                win.setPreferredOrientation(target).catch((err: Error) => {
-                  hilog.warn(DOMAIN, TAG, 'setPreferredOrientation failed: %{public}s', String(err));
-                });
-              }).catch((err: Error) => {
-                hilog.warn(DOMAIN, TAG, 'getLastWindow failed: %{public}s', String(err));
-              });
-            }
+            this.applyWindowOrientation(guestLandscape);
           }
           const wifiReqSeq = rt.getIosSimulatorWifiScanRequestSeq?.() ?? 0;
           if (wifiReqSeq > this.lastWifiScanRequestSeq) {
@@ -1950,6 +1992,9 @@ struct SimulatorRunner {
       if (!this.isWatchMode && this.firstFramePresented && this.assistiveTouchEnabled) {
         AssistiveTouchOverlay({
           isWatchMode: this.isWatchMode,
+          isDuoMode: this.isDuoMode,
+          isDuoExpanded: this.duoTargetExpanded,
+          onToggleDuoPosture: () => { this.toggleDuoPostureFromAssistive(); },
           isLandscape: this.manualLandscape,
           onToggleRotation: () => {
             // Only the poller changes the window once the guest presents the new orientation.

@@ -325,6 +325,9 @@ int32_t OnRustAudioInRead(uint8_t *out, size_t cap)
     return hm_vpm_audio_input_read(out, cap);
 }
 
+// When both locks are needed, take the dispatch lock before gSensorMutex.
+std::mutex gOrientDispatchMutex;
+
 #if defined(__OHOS__)
 struct OhSensorApi {
     void *lib = nullptr;
@@ -391,6 +394,9 @@ double gFilteredAx = 0.0, gFilteredAy = 0.0, gFilteredAz = 0.0;
 double gLastAx = 0.0, gLastAy = -1.0, gLastAz = 0.0;
 double gLastGx = 0.0, gLastGy = 0.0, gLastGz = 0.0;
 uint32_t gLastOrient = 0;
+uint32_t gManualOrientOverride = 0;
+uint32_t gManualPhysicalBaseline = 0;
+uint32_t gLastStablePhysicalOrient = 0;
 uint32_t gPendingOrient = 0;
 int64_t gPendingOrientSinceNs = 0;
 int64_t gFirstDeliverNs = 0;
@@ -456,17 +462,29 @@ void OnNativeAccelEvent(Sensor_Event *event)
         ay = gFilteredAy;
         az = gFilteredAz;
         const uint32_t derived = DeriveDeviceOrientation(ax, ay, az);
-        if (derived != 0 && derived != gLastOrient) {
-            if (derived != gPendingOrient) {
-                gPendingOrient = derived;
-                gPendingOrientSinceNs = tsNs;
-            } else if (tsNs - gPendingOrientSinceNs >= 180000000LL) {
+        // Debounce physical changes even when they match the manual HID orientation.
+        if (derived != gPendingOrient) {
+            gPendingOrient = derived;
+            gPendingOrientSinceNs = tsNs;
+        } else if (derived != 0 && tsNs - gPendingOrientSinceNs >= 180000000LL) {
+            if (derived <= 4) {
+                gLastStablePhysicalOrient = derived;
+            }
+            if (gManualOrientOverride == 0) {
+                if (derived != gLastOrient) emitOrient = derived;
+            } else if (derived <= 4) {
+                if (gManualPhysicalBaseline == 0) {
+                    gManualPhysicalBaseline = derived;
+                } else if (derived != gManualPhysicalBaseline) {
+                    gManualOrientOverride = 0;
+                    gManualPhysicalBaseline = 0;
+                    emitOrient = derived;
+                }
+            }
+            if (emitOrient != 0) {
                 gLastOrient = derived;
                 gPendingOrient = 0;
-                emitOrient = derived;
             }
-        } else {
-            gPendingOrient = 0;
         }
         if (emitOrient == 0 && gResyncTargetOrient != 0 && tsNs >= gResyncFollowupAtNs) {
             emitOrient = gResyncTargetOrient;
@@ -487,6 +505,11 @@ void OnNativeAccelEvent(Sensor_Event *event)
     const uint64_t uTs = tsNs > 0 ? static_cast<uint64_t>(tsNs) : 0ULL;
     hm_iokit_hid_motion(rawAx, rawAy, rawAz, gx, gy, gz, uTs);
     if (emitOrient != 0) {
+        std::lock_guard<std::mutex> dispatch(gOrientDispatchMutex);
+        {
+            std::lock_guard<std::mutex> lock(gSensorMutex);
+            if (gManualOrientOverride != 0) return;
+        }
         uint32_t qh = 0, qt = 0, qp = 0;
         const int32_t status = hm_iokit_hid_orientation(emitOrient, uTs, &qh, &qt, &qp);
         if (status < 2) {
@@ -604,6 +627,9 @@ void StopNativeMotionSensors()
     }
     gHasFilteredAccel = false;
     gLastOrient = 0;
+    gManualOrientOverride = 0;
+    gManualPhysicalBaseline = 0;
+    gLastStablePhysicalOrient = 0;
     gPendingOrient = 0;
     gFirstDeliverNs = 0;
     gPostBootResyncDone = false;
@@ -613,6 +639,32 @@ void StopNativeMotionSensors()
 #endif
 
 } // namespace
+
+extern "C" int32_t hm_vpm_hw_dispatch_manual_orientation(
+    uint32_t orientation, uint64_t time_ns, uint32_t *head_out, uint32_t *tail_out, uint32_t *pid_out)
+{
+    const uint32_t orient = std::clamp(orientation, 1u, 6u);
+    std::lock_guard<std::mutex> dispatch(gOrientDispatchMutex);
+#if defined(__OHOS__)
+    if (orient <= 4) {
+        std::lock_guard<std::mutex> lock(gSensorMutex);
+        gManualOrientOverride = orient;
+        gManualPhysicalBaseline = gLastStablePhysicalOrient;
+        if (gManualPhysicalBaseline == 0 && gHasFilteredAccel) {
+            const uint32_t physical = DeriveDeviceOrientation(gFilteredAx, gFilteredAy, gFilteredAz);
+            if (physical >= 1 && physical <= 4) {
+                gManualPhysicalBaseline = physical;
+            }
+        }
+        gLastOrient = orient;
+        gPendingOrient = 0;
+        gResyncTargetOrient = 0;
+        gResyncFollowupAtNs = 0;
+        gPostBootResyncDone = true;
+    }
+#endif
+    return hm_iokit_hid_orientation(orient, time_ns, head_out, tail_out, pid_out);
+}
 
 void hm_vpm_hw_init()
 {

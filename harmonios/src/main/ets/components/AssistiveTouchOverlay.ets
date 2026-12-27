@@ -3,6 +3,9 @@ import { curves } from '@kit.ArkUI';
 @Component
 export struct AssistiveTouchOverlay {
   @Prop isWatchMode: boolean = false;
+  @Prop isDuoMode: boolean = false;
+  @Prop isDuoExpanded: boolean = false;
+  onToggleDuoPosture: () => void = () => {};
   @Prop isLandscape: boolean = false;
   @Prop hostViewportW: number = 400;
   @Prop hostViewportH: number = 840;
@@ -271,14 +274,20 @@ export struct AssistiveTouchOverlay {
           }
           .width('100%')
 
-          // Middle row: 聚焦搜索 · (empty center) · App 切换器
+          // Middle row: 聚焦搜索 · Duo · App 切换器
           Row() {
             this.menuCell($r('sys.symbol.magnifyingglass'), '聚焦搜索', () => {
               this.onDispatchSwipe(0.50, 0.35, 0.50, 0.68, 180);
             })
-            Column()
-              .layoutWeight(1)
-              .height(78)
+            if (!this.isWatchMode && this.isDuoMode) {
+              this.menuCell($r('sys.symbol.rectangle_on_rectangle'), this.isDuoExpanded ? '切换\n外屏' : '展开\n内屏', () => {
+                this.onToggleDuoPosture();
+              })
+            } else {
+              Column()
+                .layoutWeight(1)
+                .height(78)
+            }
             this.menuCell($r('sys.symbol.rectangle_on_rectangle'), 'App 切换器', () => {
               this.dispatchHomeDoubleClick();
             })

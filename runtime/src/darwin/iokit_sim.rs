@@ -272,6 +272,14 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
     if height_px >= 64 {
         PANEL_HEIGHT.store(height_px, Ordering::Release);
     }
+    let new_w = PANEL_WIDTH.load(Ordering::Acquire);
+    let new_h = PANEL_HEIGHT.load(Ordering::Acquire);
+    {
+        let _guard = ORIENTATION_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !ORIENTATION_INITIALIZED.load(Ordering::Acquire) {
+            CURRENT_ORIENTATION.store(if new_w > new_h { 3 } else { 1 }, Ordering::Release);
+        }
+    }
     if (72..=1000).contains(&ppi) {
         PANEL_PPI.store(ppi, Ordering::Release);
     }
@@ -285,8 +293,6 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
             ios_root_for_reconfig = reg.ios_root.clone();
         }
     }
-    let new_w = PANEL_WIDTH.load(Ordering::Acquire);
-    let new_h = PANEL_HEIGHT.load(Ordering::Acquire);
     let duo_panel_switched = crate::darwin::sysctl::is_iphone_duo()
         && prev_w >= 64
         && prev_h >= 64
@@ -309,6 +315,9 @@ pub fn set_display_geometry(width_px: u32, height_px: u32, ppi: u32, hz: u32) {
 static PANEL_ON: AtomicBool = AtomicBool::new(true);
 static RINGER_ON: AtomicBool = AtomicBool::new(true);
 static CURRENT_ORIENTATION: AtomicU32 = AtomicU32::new(1); // UIDeviceOrientationPortrait
+static ORIENTATION_INITIALIZED: AtomicBool = AtomicBool::new(false);
+// Serialize geometry's check and store with the first external orientation.
+static ORIENTATION_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static FIRST_ORIENTATION_SENT: AtomicBool = AtomicBool::new(false);
 static SWAP_COUNTER: AtomicU32 = AtomicU32::new(0);
 static FRONT_SURFACE_ID: AtomicU32 = AtomicU32::new(0);
@@ -4357,7 +4366,11 @@ pub fn inject_hid_scroll(dx: f32, dy: f32, time_ns: u64) {
 /// the registered `orientation` HID event service (`USAGE_PAGE_SENSOR / 0x8A`).
 pub fn inject_hid_orientation(orientation: u32, time_ns: u64) -> (i32, u32, u32, u32) {
     let orient = orientation.clamp(1, 6);
-    CURRENT_ORIENTATION.store(orient, Ordering::Release);
+    {
+        let _guard = ORIENTATION_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        CURRENT_ORIENTATION.store(orient, Ordering::Release);
+        ORIENTATION_INITIALIZED.store(true, Ordering::Release);
+    }
     // Native `locationd` replacement: publish the device orientation to UIKit clients.
     let _ = crate::services::locationd::publish_device_orientation(orient);
     ensure_registry_loaded();
