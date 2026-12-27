@@ -579,6 +579,9 @@ pub fn display_render_scale() -> f32 {
     let bits = RENDER_SCALE_BITS.load(Ordering::Acquire);
     if bits != 0 {
         f32::from_bits(bits).clamp(0.40, 1.0)
+    } else if crate::darwin::sysctl::is_ipad() {
+        // iPads use native pixels at @2x even on high-density host panels.
+        1.0
     } else if crate::darwin::sysctl::is_iphone_duo() {
         // Both outer cover display (1398×2034 @3x -> 466×678 pt) and inner
         // unfolded display (2853×2007 @3x -> 951×669 pt) use native @3x so
@@ -650,10 +653,19 @@ pub extern "C" fn hm_iokit_panel_is_native_landscape() -> bool {
     pw > ph
 }
 
+fn apply_ipad_display_metrics(m: &mut ScaledDisplayMetrics) {
+    m.display_scale = 2;
+    m.effective_ppi = m.effective_ppi.min(326);
+}
+
 pub fn render_display_metrics() -> ScaledDisplayMetrics {
     let (nw, nh) = panel_dimensions();
     let nppi = PANEL_PPI.load(Ordering::Acquire);
-    compute_scaled_framebuffer_dims(nw, nh, nppi, display_render_scale())
+    let mut m = compute_scaled_framebuffer_dims(nw, nh, nppi, display_render_scale());
+    if crate::darwin::sysctl::is_ipad() {
+        apply_ipad_display_metrics(&mut m);
+    }
+    m
 }
 
 // ============================================================================
@@ -8241,6 +8253,15 @@ mod tests {
         surf_table().release_global(base_id);
         surf_table().release_global(overlay_id);
         surf_table().release_global(cpu_only_id);
+    }
+
+    #[test]
+    fn ipad_keeps_native_pixels_at_2x_on_high_density_panels() {
+        let mut m = compute_scaled_framebuffer_dims(1828, 2584, 440, 1.0);
+        assert_eq!(m.display_scale, 3);
+        apply_ipad_display_metrics(&mut m);
+        assert_eq!((m.render_width, m.render_height), (1828, 2584));
+        assert_eq!((m.display_scale, m.effective_ppi), (2, 326));
     }
 
     #[test]

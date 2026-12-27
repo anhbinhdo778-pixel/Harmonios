@@ -26,6 +26,7 @@ using RustAudioOutWriteCb = int32_t (*)(const uint8_t *pcm, size_t len, uint32_t
 using RustAudioInCtrlCb = int32_t (*)(bool start, uint32_t sampleRate, uint32_t channels);
 using RustAudioInReadCb = int32_t (*)(uint8_t *out, size_t cap);
 
+bool hm_sysctl_is_ipad();
 void hm_iokit_set_brightness_callback(RustSetBrightnessCb cb);
 void hm_iokit_set_display_brightness(float brightness);
 float hm_iokit_get_display_brightness();
@@ -416,7 +417,8 @@ uint32_t DeriveDeviceOrientation(double ax, double ay, double az)
         return ay > 0.0 ? 1u : 2u;
     }
     if (absX >= absY * 1.15 && absX > 0.45) {
-        return ax > 0.0 ? 3u : 4u;
+        const bool invertLandscape = hm_sysctl_is_ipad();
+        return (ax > 0.0) ? (invertLandscape ? 4u : 3u) : (invertLandscape ? 3u : 4u);
     }
     return 0u;
 }

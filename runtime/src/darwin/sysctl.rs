@@ -468,6 +468,15 @@ pub extern "C" fn hm_sysctl_is_watchos() -> bool {
     is_watchos()
 }
 
+pub fn is_ipad() -> bool {
+    current_machine().starts_with("iPad")
+}
+
+#[no_mangle]
+pub extern "C" fn hm_sysctl_is_ipad() -> bool {
+    is_ipad()
+}
+
 pub(crate) fn is_iphone_duo() -> bool {
     current_machine() == "iPhone19,4"
 }

@@ -326,6 +326,7 @@ struct SimulatorRunner {
   @State elapsedText: string = '0 ms';
   @State webViews: SimWebViewOverlay[] = [];
   @State isWatchMode: boolean = false;
+  @State isIpadMode: boolean = false;
   @State watchModelLabel: string = 'Apple Watch Series 9';
   @State assistiveTouchEnabled: boolean = true;
   @State hostViewportW: number = 400;
@@ -426,6 +427,9 @@ struct SimulatorRunner {
         const vmModel = String(parsed['deviceModel'] ?? parsed['model'] ?? '').trim();
         if (osType === 'watch') {
           this.isWatchMode = true;
+        }
+        if (osType === 'ipados' || vmModel.startsWith('iPad')) {
+          this.isIpadMode = true;
         }
         if (vmModel === DUO_MODEL) {
           this.enableDuoMode();
@@ -884,6 +888,9 @@ struct SimulatorRunner {
       if (fs.accessSync(featPath)) {
         const parsed = JSON.parse(fs.readTextSync(featPath)) as Record<string, Object>;
         const model = String(parsed['deviceModel'] ?? '');
+        if (model.startsWith('iPad')) {
+          this.isIpadMode = true;
+        }
         if (model === DUO_MODEL) {
           this.enableDuoMode();
           return;
@@ -1090,10 +1097,18 @@ struct SimulatorRunner {
     this.ensureCameraProviderInstalled(ctx, iosRoot);
     const watchDisplay = this.isWatchMode ? this.resolveWatchDisplayConfig() : undefined;
     const duoDisplay = this.isDuoMode ? resolveDuoDisplayForPosture(this.duoPosture) : undefined;
-    const simWidthPx = watchDisplay ? watchDisplay.width : (duoDisplay ? duoDisplay.width : this.surfaceWidthPx);
-    const simHeightPx = watchDisplay ? watchDisplay.height : (duoDisplay ? duoDisplay.height : this.surfaceHeightPx);
-    const simPpi = watchDisplay ? watchDisplay.ppi : (duoDisplay ? duoDisplay.ppi : this.displayPpi);
-    const simHz = watchDisplay ? watchDisplay.hz : (duoDisplay ? duoDisplay.hz : 120);
+    let simWidthPx = watchDisplay ? watchDisplay.width : (duoDisplay ? duoDisplay.width : this.surfaceWidthPx);
+    let simHeightPx = watchDisplay ? watchDisplay.height : (duoDisplay ? duoDisplay.height : this.surfaceHeightPx);
+    let simPpi = watchDisplay ? watchDisplay.ppi : (duoDisplay ? duoDisplay.ppi : this.displayPpi);
+    let simHz = watchDisplay ? watchDisplay.hz : (duoDisplay ? duoDisplay.hz : 120);
+    if (!this.isWatchMode && !this.isDuoMode && this.isIpadMode &&
+      fitsBootPanel(deviceInfo.productModel, isFoldableDevice())) {
+      // Keep the inner panel's portrait canvas even when booting on the cover screen.
+      simWidthPx = 1828;
+      simHeightPx = 2584;
+      simPpi = 326;
+      simHz = 120;
+    }
     if (this.isDuoMode) {
       this.duoCommittedPosture = this.duoPosture;
       try {
