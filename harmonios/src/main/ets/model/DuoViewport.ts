@@ -41,6 +41,14 @@ export function fitDuoWindow(width: number, height: number, panelWidth: number,
   // guest point even though the source panel dimensions are in pixels.
   const shortSide = Math.min(panelWidth, panelHeight) / 3;
   const longSide = Math.max(panelWidth, panelHeight) / 3;
-  return computeDuoViewport(width, height, landscape ? longSide : shortSide,
-    landscape ? shortSide : longSide);
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const targetW = landscape ? longSide : shortSide;
+  const targetH = landscape ? shortSide : longSide;
+  // Cross-multiply the relative aspect error to include the exact 5% boundary.
+  if (targetW > 0 && targetH > 0 &&
+    Math.abs(safeW * targetH - safeH * targetW) <= 0.05 * safeH * targetW) {
+    return { width: safeW, height: safeH, scale: Math.min(safeW / targetW, safeH / targetH) };
+  }
+  return computeDuoViewport(safeW, safeH, targetW, targetH);
 }

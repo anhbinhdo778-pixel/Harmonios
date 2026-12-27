@@ -1,5 +1,5 @@
 import { common, Want } from '@kit.AbilityKit';
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -340,6 +340,7 @@ struct SimulatorRunner {
   private readonly duoBridge: DuoHostBridge = new DuoHostBridge();
   @State fitBootPanel: boolean = false;
   @State duoFrameLandscape: boolean = false;
+  @State private manualLandscape: boolean = false;
   private duoDetentBucket: number = 3;
   private duoCommittedPosture: number = DUO_POSTURE_FOLDED;
   private duoAnimTimer: number = -1;
@@ -436,10 +437,10 @@ struct SimulatorRunner {
     this.isDuoMode = true;
     this.duoHostClass = this.fitBootPanel ? 'native-wide-fold' :
       classifyHostDisplay(this.surfaceWidthPx, this.surfaceHeightPx);
-    // Keep one portrait guest panel on Pura X Max even on an expanded boot.
-    const posture = this.fitBootPanel ? DUO_POSTURE_FOLDED : queryCurrentPosture();
+    const posture = queryCurrentPosture();
     const panel = resolveDuoDisplayForPosture(posture);
     this.duoFrameLandscape = panel.width > panel.height;
+    this.manualLandscape = this.duoFrameLandscape;
     this.duoPosture = posture;
     this.duoHingeAngle = defaultAngleForPosture(posture);
     this.duoDetentBucket = this.duoDetentBucketForAngle(this.duoHingeAngle);
@@ -883,19 +884,27 @@ struct SimulatorRunner {
     if (!rt?.dispatchIosSimulatorTouch) {
       return;
     }
+    // Match load_probe.cpp: use actual frame/window orientation, not pending manual intent.
+    const hostLandscape = this.surfaceWidthPx > this.surfaceHeightPx;
+    const nativeLandscape = this.isDuoMode && this.duoPosture !== DUO_POSTURE_FOLDED;
+    const rotateSwipe = (this.duoFrameLandscape || hostLandscape) && !nativeLandscape;
+    const startX = rotateSwipe ? 1 - y0 : x0;
+    const startY = rotateSwipe ? x0 : y0;
+    const endX = rotateSwipe ? 1 - y1 : x1;
+    const endY = rotateSwipe ? x1 : y1;
     const steps = Math.max(6, Math.round(durationMs / 16));
     const stepMs = Math.max(8, Math.round(durationMs / steps));
-    rt.dispatchIosSimulatorTouch(0, 0, x0, y0);
+    rt.dispatchIosSimulatorTouch(0, 0, startX, startY);
     for (let i = 1; i <= steps; i++) {
       const t = i / steps;
-      const cx = x0 + (x1 - x0) * t;
-      const cy = y0 + (y1 - y0) * t;
+      const cx = startX + (endX - startX) * t;
+      const cy = startY + (endY - startY) * t;
       setTimeout(() => {
         this.runtime?.dispatchIosSimulatorTouch?.(0, 1, cx, cy);
       }, i * stepMs);
     }
     setTimeout(() => {
-      this.runtime?.dispatchIosSimulatorTouch?.(0, 2, x1, y1);
+      this.runtime?.dispatchIosSimulatorTouch?.(0, 2, endX, endY);
     }, steps * stepMs + holdEndMs + 12);
   }
 
@@ -910,17 +919,23 @@ struct SimulatorRunner {
     }, holdMs);
   }
 
-  private openInstallerFromAssistive(): void {
+  private async openInstallerFromAssistive(): Promise<void> {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (!ctx) {
+      hilog.error(DOMAIN, TAG, 'openInstallerFromAssistive failed: no UIAbilityContext');
       return;
     }
-    ctx.startAbility({
-      bundleName: 'fun.oboard.harmonios.installer',
-      abilityName: 'InstallerAbility',
-    }).catch((err: Error) => {
-      hilog.error(DOMAIN, TAG, 'openInstallerFromAssistive failed: %{public}s', err?.message ?? String(err));
-    });
+    try {
+      await ctx.startAbility({
+        bundleName: 'fun.oboard.harmonios.installer',
+        moduleName: 'entry',
+        abilityName: 'InstallerAbility',
+      });
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.error(DOMAIN, TAG, 'openInstallerFromAssistive failed: code=%{public}d message=%{public}s',
+        err.code ?? -1, err.message ?? String(error));
+    }
   }
 
   private loadAssistiveTouchSetting(iosRoot: string): void {
@@ -1177,6 +1192,7 @@ struct SimulatorRunner {
           if (guestLandscape !== undefined && this.firstFramePresented &&
             this.duoFrameLandscape !== guestLandscape) {
             this.duoFrameLandscape = guestLandscape;
+            this.manualLandscape = guestLandscape;
           }
           if (guestLandscape !== undefined && this.firstFramePresented && guestLandscape !== this.lastLandscape) {
             this.lastLandscape = guestLandscape;
@@ -1495,25 +1511,31 @@ struct SimulatorRunner {
       liveNames, exits);
   }
 
-  private launchInstallerExportLogs(snap: SimulatorStatusPayload | undefined, elapsedMs: number): void {
+  private async launchInstallerExportLogs(snap: SimulatorStatusPayload | undefined, elapsedMs: number): Promise<void> {
     this.logBootTimeoutSnapshot(snap, elapsedMs);
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (!ctx) {
+      hilog.error(DOMAIN, TAG, 'launchInstallerExportLogs failed: no UIAbilityContext');
       return;
     }
-    ctx.startAbility({
-      bundleName: 'fun.oboard.harmonios.installer',
-      abilityName: 'InstallerAbility',
-      parameters: {
-        autoExportLogs: true,
-        bootTimeoutStage: this.lastBootStage,
-        bootTimeoutElapsedMs: elapsedMs,
-        bootTimeoutFirstBoot: this.isFirstBoot,
-        bootTimeoutFrames: snap?.presentedFrames ?? 0
-      }
-    }).catch((err: Error) => {
-      hilog.error(DOMAIN, TAG, 'launchInstallerExportLogs failed: %{public}s', err?.message ?? String(err));
-    });
+    try {
+      await ctx.startAbility({
+        bundleName: 'fun.oboard.harmonios.installer',
+        moduleName: 'entry',
+        abilityName: 'InstallerAbility',
+        parameters: {
+          autoExportLogs: true,
+          bootTimeoutStage: this.lastBootStage,
+          bootTimeoutElapsedMs: elapsedMs,
+          bootTimeoutFirstBoot: this.isFirstBoot,
+          bootTimeoutFrames: snap?.presentedFrames ?? 0
+        }
+      });
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.error(DOMAIN, TAG, 'launchInstallerExportLogs failed: code=%{public}d message=%{public}s',
+        err.code ?? -1, err.message ?? String(error));
+    }
   }
 
   private dismissBootTimeoutDialog(markUserDismissed: boolean): void {
@@ -1879,10 +1901,13 @@ struct SimulatorRunner {
       if (!this.isWatchMode && this.firstFramePresented && this.assistiveTouchEnabled) {
         AssistiveTouchOverlay({
           isWatchMode: this.isWatchMode,
-          isLandscape: this.duoFrameLandscape,
+          isLandscape: this.manualLandscape,
           onToggleRotation: () => {
             // Only the poller changes the window once the guest presents the new orientation.
-            const nextOrient = this.duoFrameLandscape ? 1 : 3;
+            this.manualLandscape = !this.manualLandscape;
+            const nextOrient = this.manualLandscape ? 3 : 1;
+            hilog.info(DOMAIN, TAG, 'AssistiveTouch orientation=%{public}d frameLandscape=%{public}s',
+              nextOrient, String(this.duoFrameLandscape));
             this.runtime?.dispatchIosSimulatorOrientation?.(nextOrient, 0);
           },
           hostViewportW: this.hostViewportW,

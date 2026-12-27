@@ -680,6 +680,12 @@ pub fn panel_dimensions() -> (u32, u32) {
     )
 }
 
+#[no_mangle]
+pub extern "C" fn hm_iokit_panel_is_native_landscape() -> bool {
+    let (pw, ph) = panel_dimensions();
+    pw > ph
+}
+
 pub fn render_display_metrics() -> ScaledDisplayMetrics {
     let (nw, nh) = panel_dimensions();
     let nppi = PANEL_PPI.load(Ordering::Acquire);

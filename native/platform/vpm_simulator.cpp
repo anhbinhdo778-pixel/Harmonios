@@ -122,6 +122,7 @@ typedef bool (*HmPresentGpuSurfaceCallback)(
 void hm_iokit_set_present_callback(HmPresentSurfaceCallback cb);
 void hm_iokit_set_gpu_present_callback(HmPresentGpuSurfaceCallback cb);
 uint32_t hm_iokit_front_surface_id();
+bool hm_iokit_panel_is_native_landscape();
 void hm_iokit_hid_touch(uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns);
 void hm_iokit_hid_button(uint32_t usage_page, uint32_t usage, bool down, uint64_t time_ns);
 void hm_iokit_hid_scroll(float dx, float dy, uint64_t time_ns);
@@ -3728,6 +3729,11 @@ void hm_ios_simulator_touch(uint32_t finger, uint32_t phase, float normX, float 
         hm_iokit_hid_touch(finger, 1, finalMove.x, finalMove.y, finalMove.ts);
     }
     hm_iokit_hid_touch(finger, phase, clampedX, clampedY, ts);
+}
+
+extern "C" __attribute__((visibility("default"))) bool hm_ios_simulator_panel_is_native_landscape_c()
+{
+    return hm_iokit_panel_is_native_landscape();
 }
 
 extern "C" void hm_ios_simulator_touch_c(uint32_t finger, uint32_t phase, float normX, float normY, uint64_t timeNs)

@@ -46,11 +46,11 @@ export struct AssistiveTouchOverlay {
     }
   }
 
-  private dispatchWatchCrownDoubleClick(): void {
-    this.onDispatchButtonTap(0x0C, 0x40, 40);
+  private dispatchHomeDoubleClick(): void {
+    this.onDispatchButtonTap(0x0C, 0x40, 45);
     setTimeout(() => {
-      this.onDispatchButtonTap(0x0C, 0x40, 40);
-    }, 105);
+      this.onDispatchButtonTap(0x0C, 0x40, 45);
+    }, 110);
   }
 
   private onHomeTap(): void {
@@ -58,11 +58,7 @@ export struct AssistiveTouchOverlay {
       clearTimeout(this.homeTapTimer);
       this.homeTapTimer = -1;
       this.closeMenu();
-      if (this.isWatchMode) {
-        this.dispatchWatchCrownDoubleClick();
-      } else {
-        this.onDispatchSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
-      }
+      this.dispatchHomeDoubleClick();
       return;
     }
     this.homeTapTimer = setTimeout(() => {
@@ -175,16 +171,17 @@ export struct AssistiveTouchOverlay {
   }
 
   @Builder
-  private menuCell(symbolRes: Resource, label: string, onTap: () => void, autoClose: boolean = true) {
+  private menuCell(symbolRes: Resource, label: string, onTap: () => void, autoClose: boolean = true,
+    muteCell: boolean = false) {
     Column({ space: 7 }) {
       SymbolGlyph(symbolRes)
         .fontSize(31)
-        .fontColor(['#F2F2F7'])
+        .fontColor([muteCell && this.muted ? '#FF9F0A' : '#F2F2F7'])
         .fontWeight(FontWeight.Regular)
       Text(label)
         .fontSize(12.5)
         .lineHeight(16)
-        .fontColor('#EBEBF0')
+        .fontColor(muteCell && this.muted ? '#FF9F0A' : '#EBEBF0')
         .textAlign(TextAlign.Center)
         .maxLines(2)
     }
@@ -199,7 +196,9 @@ export struct AssistiveTouchOverlay {
       if (Date.now() - this.menuOpenedAtMs < 260) {
         return;
       }
-      this.onHaptic(false);
+      if (!muteCell) {
+        this.onHaptic(false);
+      }
       if (autoClose) {
         this.closeMenu();
       }
@@ -251,7 +250,7 @@ export struct AssistiveTouchOverlay {
           // Top row: 通知中心 · 旋转屏幕 · 控制中心
           Row() {
             this.menuCell($r('sys.symbol.bell_fill'), '通知\n中心', () => {
-              this.onDispatchSwipe(0.28, 0.02, 0.28, 0.68, 200);
+              this.onDispatchSwipe(0.25, 0.005, 0.25, 0.72, 260);
             })
             if (this.isWatchMode) {
               Column()
@@ -266,7 +265,7 @@ export struct AssistiveTouchOverlay {
               if (this.isWatchMode) {
                 this.onDispatchButtonTap(0x0C, 0x30, 60);
               } else {
-                this.onDispatchSwipe(0.88, 0.02, 0.88, 0.44, 180);
+                this.onDispatchSwipe(0.90, 0.005, 0.90, 0.52, 220);
               }
             })
           }
@@ -281,11 +280,7 @@ export struct AssistiveTouchOverlay {
               .layoutWeight(1)
               .height(78)
             this.menuCell($r('sys.symbol.rectangle_on_rectangle'), 'App 切换器', () => {
-              if (this.isWatchMode) {
-                this.dispatchWatchCrownDoubleClick();
-              } else {
-                this.onDispatchSwipe(0.50, 0.99, 0.50, 0.66, 220, 260);
-              }
+              this.dispatchHomeDoubleClick();
             })
           }
           .width('100%')
@@ -298,7 +293,8 @@ export struct AssistiveTouchOverlay {
               () => {
                 this.muted = !this.muted;
                 this.onDispatchButtonState(0x0B, 0x2E, this.muted);
-              }
+                this.onHaptic(true);
+              }, false, true
             )
             this.menuCell($r('sys.symbol.circle_inset_filled'), '主屏幕', () => {
               this.onHomeTap();

@@ -24,11 +24,24 @@ const wide = [1848, 1264];
 const expanded = [1828, 2584];
 const sequence = [portrait, expanded, [800, 1200], [1200, 1200], wide, [740.5, 515.75], portrait];
 
-test('expanded boot keeps the full portrait panel centered', () => {
-  const view = fitDuoWindow(...expanded, ...outer, false);
-  assert.equal(Math.round(view.height), expanded[1]);
-  assert.equal(Math.round(view.width), Math.round(expanded[1] * outer[0] / outer[1]));
-  assert.ok((expanded[0] - view.width) / 2 < 30);
+for (const [width, height, panel, landscape] of [
+  [...expanded, outer, false],
+  [2584, 1828, inner, true],
+]) {
+  test(`Pura X Max fills ${width}x${height} with the ${panel} panel`, () => {
+    assert.deepEqual(fitDuoWindow(width, height, ...panel, landscape), {
+      width, height, scale: Math.min(width / (panel[0] / 3), height / (panel[1] / 3)),
+    });
+  });
+}
+
+test('fill includes both 5% boundaries and contains just outside them', () => {
+  for (const width of [95, 105]) {
+    assert.deepEqual(fitDuoWindow(width, 200, 300, 600, false),
+      { width, height: 200, scale: Math.min(width / 100, 1) });
+  }
+  assert.deepEqual(fitDuoWindow(94, 200, 300, 600, false), { width: 94, height: 188, scale: 0.94 });
+  assert.deepEqual(fitDuoWindow(106, 200, 300, 600, false), { width: 100, height: 200, scale: 1 });
 });
 
 for (const panel of [outer, inner]) {
@@ -41,7 +54,12 @@ for (const panel of [outer, inner]) {
         assert.ok(Math.min(width - view.width, height - view.height) < 1e-6);
         assert.equal(view.width > view.height, landscape);
         const expected = Math.max(...panel) / Math.min(...panel);
-        assert.ok(Math.abs(view.width / view.height - (landscape ? expected : 1 / expected)) < 1e-6);
+        const target = landscape ? expected : 1 / expected;
+        if (Math.abs(width / height - target) / target <= 0.05) {
+          assert.deepEqual([view.width, view.height], [width, height]);
+        } else {
+          assert.ok(Math.abs(view.width / view.height - target) < 1e-6);
+        }
         return view;
       });
       assert.deepEqual(views[0], views.at(-1));
@@ -55,7 +73,7 @@ test('rotation swaps the drawable dimensions without switching guest panels', ()
   assert.deepEqual([a.width, a.height], [b.height, b.width]);
 });
 
-test('guest WebView coordinates map to the same content edges after a resize', () => {
+test('uniform guest scale fits both axes and reaches at least one viewport edge', () => {
   for (const [w, h] of sequence) {
     for (const panel of [outer, inner]) {
       const landscape = panel === inner;
@@ -64,8 +82,13 @@ test('guest WebView coordinates map to the same content edges after a resize', (
       const y = (h - view.height) / 2;
       const right = x + panel[0] / 3 * view.scale;
       const bottom = y + panel[1] / 3 * view.scale;
-      assert.ok(Math.abs(right - (w - x)) < 1e-6);
-      assert.ok(Math.abs(bottom - (h - y)) < 1e-6);
+      const gapX = w - x - right;
+      const gapY = h - y - bottom;
+      assert.ok(gapX >= -1e-6 && gapY >= -1e-6);
+      assert.ok(Math.min(gapX, gapY) < 1e-6);
+      if (Math.abs(w / h / (panel[0] / panel[1]) - 1) > 0.05) {
+        assert.ok(Math.max(gapX, gapY) < 1e-6);
+      }
     }
   }
 });

@@ -36,6 +36,8 @@ void *targetHandle = nullptr;
 void *runtimeHandle = nullptr;
 
 using SimTouchCFn = void (*)(uint32_t, uint32_t, float, float, uint64_t);
+using PanelNativeLandscapeFn = bool (*)();
+std::atomic<PanelNativeLandscapeFn> g_panelNativeLandscapeFn {nullptr};
 std::atomic<SimTouchCFn> g_simTouchFn {nullptr};
 std::atomic<uint64_t> g_xcSurfaceW {1272};
 std::atomic<uint64_t> g_xcSurfaceH {2860};
@@ -118,6 +120,10 @@ void OnXcDispatchTouchEvent(OH_NativeXComponent *component, void *window)
     const float h = static_cast<float>(std::max<uint64_t>(1, g_xcSurfaceH.load(std::memory_order_acquire)));
     const uint64_t evTs = ev.timeStamp > 0 ? static_cast<uint64_t>(ev.timeStamp) : 0ULL;
 
+    const auto panelNativeLandscape = g_panelNativeLandscapeFn.load(std::memory_order_acquire);
+    const bool nativeLandscape = panelNativeLandscape && panelNativeLandscape();
+    const bool rotateTouch = (w > h) && !nativeLandscape;
+
     auto dispatchOne = [&](int32_t id, OH_NativeXComponent_TouchEventType type, float x, float y, uint64_t ts) {
         if (type == OH_NATIVEXCOMPONENT_UNKNOWN) return;
         const uint32_t phase = MapXcTouchPhase(type);
@@ -125,11 +131,8 @@ void OnXcDispatchTouchEvent(OH_NativeXComponent *component, void *window)
         if (slot < 0) return;
         const float nx = std::max(0.0f, std::min(1.0f, x / w));
         const float ny = std::max(0.0f, std::min(1.0f, y / h));
-        // backboardd always receives portrait digitizer coordinates; when HarmonyOS
-        // rotates the XComponent window into landscape (w > h), rotate touch back
-        // 90 degrees into portrait digitizer space so hit-testing stays 1:1.
-        const float outX = (w > h) ? (1.0f - ny) : nx;
-        const float outY = (w > h) ? nx : ny;
+        const float outX = rotateTouch ? (1.0f - ny) : nx;
+        const float outY = rotateTouch ? nx : ny;
         touchFn(static_cast<uint32_t>(slot), phase, outX, outY, ts);
         if (phase == 2 || phase == 3) {
             ReleaseXcFingerSlot(slot);
@@ -380,6 +383,8 @@ napi_value Load(napi_env env, napi_callback_info info)
         return nullptr;
     }
     if (auto *sym = dlsym(runtimeHandle, "hm_ios_simulator_touch_c")) {
+        auto *panelSym = dlsym(runtimeHandle, "hm_ios_simulator_panel_is_native_landscape_c");
+        g_panelNativeLandscapeFn.store(reinterpret_cast<PanelNativeLandscapeFn>(panelSym), std::memory_order_release);
         g_simTouchFn.store(reinterpret_cast<SimTouchCFn>(sym), std::memory_order_release);
     }
     napi_value exports;

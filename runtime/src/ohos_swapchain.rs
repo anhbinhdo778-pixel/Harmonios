@@ -730,7 +730,7 @@ impl RgbaBlitRenderer {
         let dst_hf = f64::from(dst_h);
         let src_aspect = src_w / src_h;
         let dst_aspect = dst_wf / dst_hf;
-        let aspect_mismatch = (src_aspect - dst_aspect).abs() / dst_aspect.max(1e-6) > 0.03;
+        let aspect_mismatch = (src_aspect - dst_aspect).abs() / dst_aspect.max(1e-6) > 0.05;
         let (vp_x, vp_y, vp_w, vp_h) = if aspect_mismatch {
             if src_aspect > dst_aspect {
                 let h = (dst_wf / src_aspect).max(1.0);

@@ -9,6 +9,14 @@
 #include <unistd.h>
 
 namespace {
+static_assert(EvaluateReclaimPlan(1900, 1100, 1800, HmPagerReclaimMode::Adaptive, 128, 4).skip);
+static_assert(!EvaluateReclaimPlan(2300, 1400, 1800, HmPagerReclaimMode::Adaptive, 128, 4).skip);
+static_assert(EvaluateReclaimPlan(2950, 1600, 1500, HmPagerReclaimMode::Adaptive, 128, 4).emergency);
+static_assert(EvaluateReclaimPlan(2950, 1600, 1500, HmPagerReclaimMode::Adaptive, 128, 4).idleThresholdSec == 0);
+static_assert(EvaluateReclaimPlan(2500, 1500, 1800, HmPagerReclaimMode::Adaptive, 128, 4).pressure == 1);
+static_assert(!EvaluateReclaimPlan(2800, 1700, 1800, HmPagerReclaimMode::Adaptive, 128, 4).emergency);
+static_assert(EvaluateReclaimPlan(2100, 1200, 1800, HmPagerReclaimMode::Cold, 128, 4).budgetMb == 128);
+
 constexpr uint64_t PAGE = 0x4000, SPAN = 0x20000;
 uint64_t lastModifier = 0, lastKey = 0;
 uint64_t Sign(uint64_t pointer, uint64_t modifier, uint32_t key) {
